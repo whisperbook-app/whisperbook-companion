@@ -1,0 +1,787 @@
+use super::*;
+use axum::{body::Body, http::Request};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+fn config(dir: &std::path::Path) -> Config {
+    serde_json::from_value(json!({"data_dir":dir,"clients":[{"client_id":"alice","token":"alice-test-token-123456","book_ids":["book-a"]},{"client_id":"bob","token":"bob-test-token-12345678","book_ids":["book-b"]}],"workers":2,"retained_events":2,"modules":[{"adapter_id":"test","binary":"/usr/bin/python3","args":[dir.parent().unwrap().join("processor.py")],"operations":["document.capture"]}]})).unwrap()
+}
+fn fixture() -> (tempfile::TempDir, Host) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("processor.py"),r#"import json,sys,time,pathlib,hashlib
+if sys.argv[1]=='describe':
+ print(json.dumps({'adapter_id':'test','operations':['document.capture']}));sys.exit(0)
+v=json.load(sys.stdin);r=v['request'];mode=r['payload'].get('mode','ok')
+if mode=='slow': time.sleep(.5)
+if mode=='hang':
+ import os
+ store=pathlib.Path(sys.argv[sys.argv.index('--store')+1]);(store/'processor.pid').write_text(str(os.getpid()));time.sleep(5)
+if mode=='partial':
+ print(json.dumps({'execution_id':v['execution_id'],'attempt_id':v['attempt_id'],'sequence':0,'type':'progress','done':0,'total':1})[:15],end='',flush=True);time.sleep(.4)
+ print(json.dumps({'execution_id':v['execution_id'],'attempt_id':v['attempt_id'],'sequence':0,'type':'progress','done':0,'total':1})[15:],flush=True)
+sequence=1 if mode=='partial' else 0
+if mode=='typed-fail':
+ print(json.dumps({'execution_id':v['execution_id'],'attempt_id':v['attempt_id'],'sequence':0,'type':'failed','error':{'code':'unsupported','message':'Synthetic unsupported profile','retryable':False}}),flush=True);sys.exit(1)
+outputs=[]
+if mode in ('missing','mismatch','output'):
+ data=b'hello';h=hashlib.sha256(data).hexdigest();ref={'schema_id':'whisperbook.text_bytes','schema_version':1,'sha256':h,'media_type':'text/plain','byte_length':len(data)};outputs=[ref]
+ if mode!='missing':
+  p=pathlib.Path(sys.argv[sys.argv.index('--store')+1])/'objects'/h;p.write_bytes(b'wrong' if mode=='mismatch' else data)
+result={'input_dependencies':r['input_artifacts'],'output_refs':outputs,'coverage':{'status':'complete'},'implementation_provenance':{'adapter_id':'test','adapter_version':'0.1.0','execution_profile':r['execution_profile'],'diagnostic':True},'quality_observations':[]}
+print(json.dumps({'execution_id':v['execution_id'],'attempt_id':v['attempt_id'],'sequence':sequence,'type':'completed','result':result}),flush=True)
+"#).unwrap();
+    let host = Host::open(config(&dir.path().join("data"))).unwrap();
+    (dir, host)
+}
+fn client(host: &Host) -> Client {
+    host.inner.config.clients[0].clone()
+}
+fn request(mode: &str) -> Value {
+    json!({"operation_id":"document.capture","operation_version":1,"payload":{"mode":mode},"input_artifacts":[],"required_features":[],"execution_profile":{"profile_id":"default","adapter_id":"test","adapter_version":"0.1.0","model_assets":[],"settings":{}}})
+}
+fn submission(id: &str, mode: &str) -> SubmitRequest {
+    SubmitRequest {
+        execution_id: id.into(),
+        book_id: "book-a".into(),
+        request: request(mode),
+    }
+}
+fn completed(claim: &Claim) -> Value {
+    json!({"execution_id":claim.id,"attempt_id":format!("{}-attempt-{}",claim.id,claim.attempt),"sequence":0,"type":"completed","result":{"input_dependencies":[],"output_refs":[],"coverage":{"status":"complete"},"implementation_provenance":{"adapter_id":"test","adapter_version":"0.1.0","execution_profile":claim.request["execution_profile"],"diagnostic":true},"quality_observations":[]}})
+}
+fn current(host: &Host, id: &str) -> Value {
+    let db = host.inner.db.lock().unwrap();
+    execution_envelope(&db, id, None, host.inner.config.retained_events).unwrap()
+}
+async fn call(
+    host: &Host,
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(url)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let response = host
+        .router()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+#[test]
+fn duplicate_concurrent_submission_and_immutable_request() {
+    let (_dir, host) = fixture();
+    let barrier = Arc::new(std::sync::Barrier::new(12));
+    let threads = (0..12)
+        .map(|_| {
+            let h = host.clone();
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                h.submit_for(&client(&h), submission("same", "ok")).unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    for t in threads {
+        assert_eq!(t.join().unwrap()["snapshot"]["execution_id"], "same");
+    }
+    assert_eq!(
+        host.inner
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM executions", [], |r| r
+                .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        host.submit_for(&client(&host), submission("same", "different"))
+            .unwrap_err()
+            .code,
+        "execution_conflict"
+    );
+}
+#[test]
+fn cancel_complete_race_is_atomic_and_stale_fence_rejected() {
+    let (_dir, host) = fixture();
+    for i in 0..25 {
+        let id = format!("race-{i}");
+        host.submit_for(&client(&host), submission(&id, "ok"))
+            .unwrap();
+        let claim = host.claim_next().unwrap().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let h = host.clone();
+        let b = barrier.clone();
+        let id_copy = id.clone();
+        let cancel = std::thread::spawn(move || {
+            b.wait();
+            h.control_for(
+                &client(&h),
+                &id_copy,
+                ControlRequest {
+                    command_id: "cancel".into(),
+                    expected_revision: 1,
+                    action: "cancel".into(),
+                },
+            )
+        });
+        barrier.wait();
+        let result = host.publish(&claim, std::path::Path::new("unused"), completed(&claim));
+        let cancelled = cancel.join().unwrap();
+        assert_ne!(result.is_ok(), cancelled.is_ok());
+        let snapshot = current(&host, &id);
+        let events = snapshot["snapshot"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(["completed", "cancelled"].contains(&events[0]["type"].as_str().unwrap()));
+        assert_eq!(
+            host.publish(&claim, std::path::Path::new("unused"), completed(&claim))
+                .unwrap_err()
+                .code,
+            "stale_fence"
+        );
+    }
+}
+#[test]
+fn controls_are_idempotent_cas_and_conflict_checked() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("id", "ok"))
+        .unwrap();
+    let make = || ControlRequest {
+        command_id: "cmd".into(),
+        expected_revision: 0,
+        action: "cancel".into(),
+    };
+    let a = host.control_for(&client(&host), "id", make()).unwrap();
+    assert_eq!(host.control_for(&client(&host), "id", make()).unwrap(), a);
+    assert_eq!(
+        host.control_for(
+            &client(&host),
+            "id",
+            ControlRequest {
+                command_id: "cmd".into(),
+                expected_revision: 1,
+                action: "cancel".into()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "command_conflict"
+    );
+}
+#[tokio::test]
+async fn process_outputs_durable_missing_mismatch_fail_and_partial_lines_work() {
+    let (_dir, host) = fixture();
+    for mode in ["output", "missing", "mismatch", "partial"] {
+        host.submit_for(&client(&host), submission(mode, mode))
+            .unwrap();
+        let claim = host.claim_next().unwrap().unwrap();
+        let id = claim.id.clone();
+        let fence = claim.fence;
+        if let Err(e) = host.execute(claim).await {
+            host.fail_attempt(&id, fence, portable_error(e.code), &e.message, false)
+                .unwrap();
+        }
+        let value = current(&host, mode);
+        if ["missing", "mismatch"].contains(&mode) {
+            assert_eq!(value["snapshot"]["state"], "failed");
+            assert_eq!(value["snapshot"]["error"]["code"], "integrity_failure");
+        } else {
+            assert_eq!(value["snapshot"]["state"], "completed");
+        }
+        if mode == "output" {
+            let r: ArtifactRef =
+                serde_json::from_value(value["snapshot"]["result"]["output_refs"][0].clone())
+                    .unwrap();
+            host.validate_stored(&r).unwrap();
+        }
+    }
+}
+#[tokio::test]
+async fn auth_book_owner_and_hash_probes_are_scoped() {
+    let (_dir, host) = fixture();
+    assert_eq!(
+        call(&host, "GET", "/v1/capabilities", None, Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&host, "GET", "/v1/capabilities", Some("bad"), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let token = &client(&host).token;
+    host.submit_for(&client(&host), submission("private", "ok"))
+        .unwrap();
+    assert_eq!(
+        call(
+            &host,
+            "GET",
+            "/v1/executions/private",
+            Some("bob-test-token-12345678"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &host,
+            "GET",
+            &format!("/v1/artifacts/{}?book_id=book-b", "0".repeat(64)),
+            Some(token),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+}
+#[tokio::test]
+async fn artifact_upload_integrity_and_range_boundaries() {
+    let (_dir, host) = fixture();
+    let bytes = b"abcdef";
+    let hash = digest(bytes);
+    let url = format!("/v1/artifacts/{hash}?book_id=book-a");
+    let upload = |declared: &str| {
+        Request::builder()
+            .method("PUT")
+            .uri(&url)
+            .header("authorization", "Bearer alice-test-token-123456")
+            .header("x-artifact-schema-id", "whisperbook.text_bytes")
+            .header("x-artifact-schema-version", "1")
+            .header("x-artifact-media-type", "text/plain")
+            .header("x-artifact-byte-length", declared)
+            .body(Body::from(bytes.to_vec()))
+            .unwrap()
+    };
+    assert_eq!(
+        host.router().oneshot(upload("7")).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        host.router().oneshot(upload("6")).await.unwrap().status(),
+        StatusCode::OK
+    );
+    for (range, status, expected) in [
+        ("bytes=1-3", 206, "bcd"),
+        ("bytes=-2", 206, "ef"),
+        ("bytes=4-", 206, "ef"),
+        ("bytes=6-8", 416, ""),
+        ("bytes=3-1", 416, ""),
+        ("bytes=0-1,3-4", 416, ""),
+    ] {
+        let req = Request::builder()
+            .uri(&url)
+            .header("authorization", "Bearer alice-test-token-123456")
+            .header("range", range)
+            .body(Body::empty())
+            .unwrap();
+        let r = host.router().oneshot(req).await.unwrap();
+        assert_eq!(r.status().as_u16(), status);
+        let actual = r.into_body().collect().await.unwrap().to_bytes();
+        if status == 206 {
+            assert_eq!(&actual[..], expected.as_bytes());
+        }
+    }
+    let private = Request::builder()
+        .uri(&url)
+        .header("authorization", "Bearer bob-test-token-12345678")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        host.router().oneshot(private).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+}
+#[test]
+fn observation_cursor_expiry_returns_current_snapshot() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("events", "ok"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    for i in 0..5 {
+        host.publish(&claim,std::path::Path::new("unused"),json!({"execution_id":"events","attempt_id":"events-attempt-1","sequence":i,"type":"progress","done":i,"total":5})).unwrap();
+    }
+    let db = host.inner.db.lock().unwrap();
+    let value = execution_envelope(&db, "events", Some(0), 2).unwrap();
+    assert_eq!(value["cursor_expired"], true);
+    assert_eq!(value["next_cursor"], 5);
+    assert_eq!(value["snapshot"]["events"].as_array().unwrap().len(), 2);
+}
+#[tokio::test]
+async fn bounded_workers_and_durable_queued_resume() {
+    let (dir, host) = fixture();
+    for i in 0..5 {
+        host.submit_for(&client(&host), submission(&format!("job-{i}"), "slow"))
+            .unwrap();
+    }
+    let config = host.inner.config.clone();
+    drop(host);
+    let host = Host::open(config).unwrap();
+    let handles = host.start_workers();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        host.inner
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM executions WHERE status='running'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+        2
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let count = host
+                .inner
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM executions WHERE status='completed'",
+                    [],
+                    |r| r.get::<_, u32>(0),
+                )
+                .unwrap();
+            if count == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        host.inner
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM executions WHERE status='completed'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+        5
+    );
+    for h in handles {
+        h.abort();
+        let _ = h.await;
+    }
+    drop(host);
+    drop(dir);
+}
+#[test]
+fn restart_interrupts_live_attempt_requires_explicit_bounded_retry() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("restart", "ok"))
+        .unwrap();
+    let old = host.claim_next().unwrap().unwrap();
+    let config = host.inner.config.clone();
+    drop(host);
+    let host = Host::open(config).unwrap();
+    assert_eq!(current(&host, "restart")["snapshot"]["state"], "failed");
+    assert_eq!(
+        current(&host, "restart")["snapshot"]["error"]["code"],
+        "unavailable"
+    );
+    assert_eq!(
+        host.publish(&old, std::path::Path::new("unused"), completed(&old))
+            .unwrap_err()
+            .code,
+        "stale_fence"
+    );
+    let revision = current(&host, "restart")["revision"].as_u64().unwrap();
+    host.control_for(
+        &client(&host),
+        "restart",
+        ControlRequest {
+            command_id: "retry-1".into(),
+            expected_revision: revision,
+            action: "retry".into(),
+        },
+    )
+    .unwrap();
+    let new = host.claim_next().unwrap().unwrap();
+    assert!(new.fence > old.fence);
+    assert_eq!(new.attempt, 2);
+}
+#[tokio::test]
+async fn pairing_is_one_time_and_persists_consumption() {
+    let (dir, host) = fixture();
+    let mut config = host.inner.config.clone();
+    drop(host);
+    config.pairing_token = Some("one-time-test-token-1234".into());
+    config.pairing_book_ids = vec!["book-a".into()];
+    let host = Host::open(config.clone()).unwrap();
+    let body = json!({"pairing_token":"one-time-test-token-1234","client_id":"paired"});
+    let (status, value) = call(&host, "POST", "/v1/pair", None, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        call(
+            &host,
+            "GET",
+            "/v1/capabilities",
+            value["token"].as_str(),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    drop(host);
+    let host = Host::open(config).unwrap();
+    assert_eq!(
+        call(&host, "POST", "/v1/pair", None, body).await.0,
+        StatusCode::CONFLICT
+    );
+    drop(host);
+    drop(dir);
+}
+#[test]
+fn exclusive_host_lock_and_profile_no_fallback() {
+    let (_dir, host) = fixture();
+    assert!(Host::open(host.inner.config.clone()).is_err());
+    let mut request = submission("profile", "ok");
+    request.request["execution_profile"]["adapter_version"] = json!("99.0.0");
+    assert_eq!(
+        host.submit_for(&client(&host), request).unwrap_err().code,
+        "unsupported_profile"
+    );
+}
+
+#[test]
+fn expired_lease_and_attempt_limit_are_enforced() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("lease", "ok"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.inner
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE executions SET lease=0 WHERE id='lease'", [])
+        .unwrap();
+    assert!(!host.renew("lease", claim.fence).unwrap());
+    assert_eq!(
+        host.publish(&claim, std::path::Path::new("unused"), completed(&claim))
+            .unwrap_err()
+            .code,
+        "stale_fence"
+    );
+    host.fail_attempt("lease", claim.fence, "unavailable", "Worker lost", true)
+        .unwrap();
+    for i in 0..2 {
+        let revision = current(&host, "lease")["revision"].as_u64().unwrap();
+        host.control_for(
+            &client(&host),
+            "lease",
+            ControlRequest {
+                command_id: format!("retry-{i}"),
+                expected_revision: revision,
+                action: "retry".into(),
+            },
+        )
+        .unwrap();
+        let next = host.claim_next().unwrap().unwrap();
+        assert!(next.fence > claim.fence);
+        host.fail_attempt("lease", next.fence, "unavailable", "Worker lost", true)
+            .unwrap();
+    }
+    let revision = current(&host, "lease")["revision"].as_u64().unwrap();
+    assert_eq!(
+        host.control_for(
+            &client(&host),
+            "lease",
+            ControlRequest {
+                command_id: "retry-over-limit".into(),
+                expected_revision: revision,
+                action: "retry".into()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "attempt_limit"
+    );
+}
+
+#[tokio::test]
+async fn authentication_precedes_json_decoding() {
+    let (_dir, host) = fixture();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/executions")
+        .header("content-type", "application/json")
+        .body(Body::from("malformed JSON"))
+        .unwrap();
+    assert_eq!(
+        host.router().oneshot(req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn cancellation_terminates_the_owned_processor() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("cancel-process", "hang"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    let marker = host
+        .inner
+        .config
+        .data_dir
+        .join("attempts")
+        .join(format!("{}-{}", digest(claim.id.as_bytes()), claim.fence))
+        .join("processor.pid");
+    let worker = host.clone();
+    let task = tokio::spawn(async move { worker.execute(claim).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.control_for(
+        &client(&host),
+        "cancel-process",
+        ControlRequest {
+            command_id: "cancel-own-process".into(),
+            expected_revision: 1,
+            action: "cancel".into(),
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        current(&host, "cancel-process")["snapshot"]["state"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn nonzero_exit_preserves_valid_typed_failure() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("typed-fail", "typed-fail"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.execute(claim).await.unwrap();
+    let value = current(&host, "typed-fail");
+    assert_eq!(value["snapshot"]["error"]["code"], "unsupported");
+    assert_eq!(value["snapshot"]["error"]["retryable"], false);
+}
+#[test]
+fn retry_keeps_portable_attempt_sequences_and_independent_http_cursor() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("sequences", "ok"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.fail_attempt(&claim.id, claim.fence, "unavailable", "Worker lost", true)
+        .unwrap();
+    let revision = current(&host, "sequences")["revision"].as_u64().unwrap();
+    host.control_for(
+        &client(&host),
+        "sequences",
+        ControlRequest {
+            command_id: "retry-sequence".into(),
+            expected_revision: revision,
+            action: "retry".into(),
+        },
+    )
+    .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    assert_eq!(current(&host, "sequences")["snapshot"]["last_sequence"], -1);
+    let event = completed(&claim);
+    host.publish(&claim, std::path::Path::new("unused"), event.clone())
+        .unwrap();
+    let value = current(&host, "sequences");
+    assert_eq!(value["next_cursor"], 2);
+    assert_eq!(value["snapshot"]["last_sequence"], 0);
+    assert_eq!(value["snapshot"]["events"][1], event);
+    assert_eq!(value["snapshot"]["events"][0]["sequence"], 0);
+}
+
+#[test]
+fn full_reference_and_transitive_grants_are_required() {
+    let (_dir, host) = fixture();
+    let raw = b"synthetic text";
+    let text = ArtifactRef {
+        schema_id: "whisperbook.text_bytes".into(),
+        schema_version: 1,
+        sha256: digest(raw),
+        media_type: "text/plain".into(),
+        byte_length: raw.len() as u64,
+    };
+    let json = canonical(
+        &json!({"schema_id":"whisperbook.source_snapshot","schema_version":1,"content":text}),
+    )
+    .unwrap();
+    let source = ArtifactRef {
+        schema_id: "whisperbook.source_snapshot".into(),
+        schema_version: 1,
+        sha256: digest(&json),
+        media_type: "application/json".into(),
+        byte_length: json.len() as u64,
+    };
+    {
+        let db = host.inner.db.lock().unwrap();
+        for (r, b) in [(&text, raw.as_slice()), (&source, json.as_slice())] {
+            atomic_file(&host.object_path(&r.sha256), b).unwrap();
+            db.execute(
+                "INSERT INTO artifacts VALUES(?,?)",
+                params![r.sha256, serde_json::to_string(r).unwrap()],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO grants VALUES('alice','book-a',?)",
+            [&source.sha256],
+        )
+        .unwrap();
+    }
+    let mut submission = submission("transitive", "ok");
+    submission.request["payload"] = json!({"source_snapshot":source});
+    submission.request["input_artifacts"] = json!([source]);
+    assert_eq!(
+        host.submit_for(
+            &client(&host),
+            SubmitRequest {
+                execution_id: submission.execution_id.clone(),
+                book_id: submission.book_id.clone(),
+                request: submission.request.clone()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "undeclared_artifact"
+    );
+    submission.request["input_artifacts"] = json!([source, text]);
+    assert_eq!(
+        host.submit_for(
+            &client(&host),
+            SubmitRequest {
+                execution_id: submission.execution_id.clone(),
+                book_id: submission.book_id.clone(),
+                request: submission.request.clone()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "forbidden"
+    );
+    host.inner
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants VALUES('alice','book-a',?)",
+            [&text.sha256],
+        )
+        .unwrap();
+    let mut wrong = text.clone();
+    wrong.byte_length += 1;
+    submission.request["input_artifacts"] = json!([source, wrong]);
+    assert_eq!(
+        host.submit_for(
+            &client(&host),
+            SubmitRequest {
+                execution_id: submission.execution_id.clone(),
+                book_id: submission.book_id.clone(),
+                request: submission.request.clone()
+            }
+        )
+        .unwrap_err()
+        .code,
+        "undeclared_artifact"
+    );
+    submission.request["input_artifacts"] = json!([source, text]);
+    host.submit_for(&client(&host), submission).unwrap();
+}
+
+#[tokio::test]
+async fn http_and_library_reject_ambiguous_request_identity() {
+    let (_dir, host) = fixture();
+    let request_text = serde_json::to_string(&request("ok")).unwrap();
+    let duplicate = format!(
+        "{{\"execution_id\":\"a\",\"execution_id\":\"b\",\"book_id\":\"book-a\",\"request\":{request_text}}}"
+    );
+    let unsafe_number = format!(
+        "{{\"execution_id\":\"a\",\"book_id\":\"book-a\",\"request\":{}}}",
+        request_text.replace("\"mode\":\"ok\"", "\"mode\":9007199254740992")
+    );
+    for body in [duplicate, unsafe_number] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/executions")
+            .header("authorization", "Bearer alice-test-token-123456")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            host.router().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut invalid = submission("unsafe-library", "ok");
+    invalid.request["payload"]["number"] = json!(9_007_199_254_740_992u64);
+    assert_eq!(
+        host.submit_for(&client(&host), invalid).unwrap_err().code,
+        "invalid_input"
+    );
+    assert_eq!(
+        host.inner
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM executions", [], |r| r
+                .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn retired_host_releases_lock_despite_inherited_descriptor() {
+    let (_dir, host) = fixture();
+    let config = host.inner.config.clone();
+    // dup() and fork() retain the same open file description. This deterministically models
+    // a concurrent processor child retaining CLOEXEC descriptors until its exec completes.
+    let inherited = host.inner._lock.0.try_clone().unwrap();
+    let lifetime = Arc::downgrade(&host.inner);
+    drop(host);
+    assert!(
+        lifetime.upgrade().is_none(),
+        "A live Host Arc still owns the lock"
+    );
+    let reopened = Host::open(config.clone()).expect("A retired host must explicitly unlock");
+    assert!(inherited.try_lock_exclusive().is_err());
+    drop(inherited);
+    assert!(
+        Host::open(config).is_err(),
+        "The new live host must retain exclusivity"
+    );
+    drop(reopened);
+}

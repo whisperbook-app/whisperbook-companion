@@ -1,0 +1,2000 @@
+mod strict_json;
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use fs2::FileExt;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_bind")]
+    pub bind: SocketAddr,
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub clients: Vec<Client>,
+    #[serde(default)]
+    pub pairing_token: Option<String>,
+    #[serde(default)]
+    pub pairing_book_ids: Vec<String>,
+    #[serde(default)]
+    pub modules: Vec<Module>,
+    #[serde(default = "default_workers")]
+    pub workers: usize,
+    #[serde(default = "default_lease")]
+    pub lease_seconds: u64,
+    #[serde(default = "default_attempts")]
+    pub max_attempts: u32,
+    #[serde(default = "default_bytes")]
+    pub max_artifact_bytes: usize,
+    #[serde(default = "default_events")]
+    pub retained_events: usize,
+}
+fn default_bind() -> SocketAddr {
+    "127.0.0.1:9443".parse().unwrap()
+}
+fn default_workers() -> usize {
+    2
+}
+fn default_lease() -> u64 {
+    30
+}
+fn default_attempts() -> u32 {
+    3
+}
+fn default_bytes() -> usize {
+    64 * 1024 * 1024
+}
+fn default_events() -> usize {
+    1000
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Client {
+    pub client_id: String,
+    pub token: String,
+    pub book_ids: Vec<String>,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Module {
+    pub adapter_id: String,
+    #[serde(default = "default_version")]
+    pub adapter_version: String,
+    pub binary: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub operations: Vec<String>,
+}
+fn default_version() -> String {
+    "0.1.0".into()
+}
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRef {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub sha256: String,
+    pub media_type: String,
+    pub byte_length: u64,
+}
+impl ArtifactRef {
+    fn validate(&self) -> Result<(), ApiError> {
+        if !self
+            .schema_id
+            .strip_prefix("whisperbook.")
+            .is_some_and(|s| {
+                !s.is_empty()
+                    && s.as_bytes()[0].is_ascii_lowercase()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+            || self.schema_version != 1
+            || self.media_type.is_empty()
+            || !valid_hash(&self.sha256)
+        {
+            return Err(bad(
+                "invalid_artifact_ref",
+                "Invalid full artifact reference",
+            ));
+        }
+        Ok(())
+    }
+}
+fn valid_hash(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+#[derive(Clone)]
+pub struct Host {
+    inner: Arc<Inner>,
+}
+struct Inner {
+    config: Config,
+    db: Mutex<Connection>,
+    capabilities: Mutex<Vec<Value>>,
+    // Declared last so SQLite is closed before the directory lock is released.
+    _lock: HostLock,
+}
+struct HostLock(fs::File);
+impl Drop for HostLock {
+    fn drop(&mut self) {
+        // Closing alone leaves flock held while a concurrently forked child retains the
+        // open file description before exec. Explicit unlock ends this host's ownership.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for ApiError {}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({"error":{"code":self.code,"message":self.message,"retryable":false}})),
+        )
+            .into_response()
+    }
+}
+fn bad(code: &'static str, msg: impl Into<String>) -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code,
+        message: msg.into(),
+    }
+}
+fn conflict(code: &'static str, msg: impl Into<String>) -> ApiError {
+    ApiError {
+        status: StatusCode::CONFLICT,
+        code,
+        message: msg.into(),
+    }
+}
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "internal",
+        message: e.to_string(),
+    }
+}
+fn forbidden() -> ApiError {
+    ApiError {
+        status: StatusCode::FORBIDDEN,
+        code: "forbidden",
+        message: "Scope does not grant this resource".into(),
+    }
+}
+fn missing() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "not_found",
+        message: "Resource unavailable".into(),
+    }
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+fn canonical(v: &Value) -> Result<Vec<u8>, ApiError> {
+    strict_json::safe_numbers(v).map_err(|e| bad("invalid_input", e))?;
+    serde_jcs::to_vec(v).map_err(internal)
+}
+fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    let value = strict_json::parse(bytes).map_err(|e| bad("invalid_input", e))?;
+    serde_json::from_value(value).map_err(|e| bad("invalid_input", e.to_string()))
+}
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn dbjson(s: String) -> Value {
+    serde_json::from_str(&s).unwrap_or(Value::Null)
+}
+
+impl Host {
+    pub fn open(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
+        if config.workers == 0
+            || config.workers > 64
+            || config.lease_seconds < 2
+            || config.max_attempts == 0
+            || config.retained_events == 0
+            || config.max_artifact_bytes == 0
+        {
+            return Err("invalid host limits".into());
+        }
+        let mut ids = HashSet::new();
+        let mut tokens = HashSet::new();
+        for c in &config.clients {
+            if c.client_id.is_empty()
+                || c.token.len() < 16
+                || !ids.insert(c.client_id.clone())
+                || !tokens.insert(c.token.clone())
+            {
+                return Err("clients need unique IDs and tokens of at least 16 characters".into());
+            }
+        }
+        if config.pairing_token.as_ref().is_some_and(|v| v.len() < 16) {
+            return Err("pairing token must be at least 16 characters".into());
+        }
+        let mut adapters = HashSet::new();
+        for m in &config.modules {
+            if !m.binary.is_absolute()
+                || !m.binary.is_file()
+                || !adapters.insert(m.adapter_id.clone())
+            {
+                return Err(
+                    "module binaries must be existing absolute paths with unique adapter IDs"
+                        .into(),
+                );
+            }
+        }
+        fs::create_dir_all(&config.data_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config.data_dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(config.data_dir.join("host.lock"))?;
+        lock.try_lock_exclusive()
+            .map_err(|_| "another host owns this data directory")?;
+        let lock = HostLock(lock);
+        fs::create_dir_all(config.data_dir.join("objects"))?;
+        fs::create_dir_all(config.data_dir.join("attempts"))?;
+        let db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                config.data_dir.join("ledger.sqlite3"),
+                fs::Permissions::from_mode(0o600),
+            )?;
+        }
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS artifacts (hash TEXT PRIMARY KEY, reference TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS grants (client TEXT, book TEXT, hash TEXT, PRIMARY KEY(client,book,hash));
+        CREATE TABLE IF NOT EXISTS executions (id TEXT PRIMARY KEY, client TEXT NOT NULL, book TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 0, fence INTEGER NOT NULL DEFAULT 0, lease INTEGER NOT NULL DEFAULT 0, next_sequence INTEGER NOT NULL DEFAULT 0, attempt_next_sequence INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT);
+        CREATE TABLE IF NOT EXISTS events (execution TEXT, sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(execution,sequence));
+        CREATE TABLE IF NOT EXISTS commands (execution TEXT, command_id TEXT, request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(execution,command_id));
+        CREATE TABLE IF NOT EXISTS paired_clients (client TEXT PRIMARY KEY, token TEXT UNIQUE, books TEXT);
+        CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);")?;
+        let has_attempt_sequence = {
+            let mut stmt = db.prepare("PRAGMA table_info(executions)")?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            names.iter().any(|n| n == "attempt_next_sequence")
+        };
+        if !has_attempt_sequence {
+            db.execute_batch("ALTER TABLE executions ADD COLUMN attempt_next_sequence INTEGER NOT NULL DEFAULT 0; UPDATE executions SET attempt_next_sequence=COALESCE((SELECT MAX(CAST(json_extract(event,'$.sequence') AS INTEGER))+1 FROM events WHERE execution=executions.id AND json_extract(event,'$.attempt_id')=executions.id||'-attempt-'||MAX(executions.attempt,1)),0);")?;
+        }
+        let host = Self {
+            inner: Arc::new(Inner {
+                config,
+                db: Mutex::new(db),
+                capabilities: Mutex::new(vec![]),
+                _lock: lock,
+            }),
+        };
+        host.recover()?;
+        Ok(host)
+    }
+    fn recover(&self) -> Result<(), ApiError> {
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        let ids = {
+            let mut stmt = tx
+                .prepare("SELECT id,attempt FROM executions WHERE status='running'")
+                .map_err(internal)?;
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?
+        };
+        for (id, attempt) in ids {
+            let error = json!({"code":"unavailable","message":"Worker lost: host restarted while attempt was running; explicit retry required","retryable":true});
+            tx.execute("UPDATE executions SET status='worker_lost',revision=revision+1,fence=fence+1,lease=0,error=? WHERE id=?",params![error.to_string(),id]).map_err(internal)?;
+            append_event(
+                &tx,
+                &id,
+                json!({"execution_id":id,"attempt_id":format!("{id}-attempt-{attempt}"),"type":"failed","error":error}),
+                self.inner.config.retained_events,
+            )?;
+        }
+        tx.commit().map_err(internal)
+    }
+    pub fn router(&self) -> Router {
+        let protected = Router::new()
+            .route("/v1/capabilities", get(capabilities))
+            .route("/v1/artifacts/{hash}", get(get_artifact).put(put_artifact))
+            .route("/v1/executions", post(submit))
+            .route("/v1/executions/{id}", get(snapshot))
+            .route("/v1/executions/{id}/events", get(observe))
+            .route("/v1/executions/{id}/control", post(control))
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                authorize,
+            ));
+        Router::new()
+            .merge(protected)
+            .route("/v1/pair", post(pair))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                self.inner.config.max_artifact_bytes,
+            ))
+            .with_state(self.clone())
+    }
+    pub async fn serve(self, http_loopback: bool) -> Result<(), Box<dyn std::error::Error>> {
+        if http_loopback && !self.inner.config.bind.ip().is_loopback() {
+            return Err("unencrypted HTTP is restricted to explicit loopback testing".into());
+        }
+        self.load_capabilities().await?;
+        let workers = self.start_workers();
+        let bind = self.inner.config.bind;
+        if http_loopback {
+            eprintln!("TEST HTTP listening on {bind}");
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            axum::serve(listener, self.router())
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+        } else {
+            let (cert, key) = self.tls_files()?;
+            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+            eprintln!("HTTPS listening on {bind}");
+            let handle = axum_server::Handle::new();
+            let stop = handle.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                stop.graceful_shutdown(Some(Duration::from_secs(3)));
+            });
+            axum_server::bind_rustls(bind, tls)
+                .handle(handle)
+                .serve(self.router().into_make_service())
+                .await?;
+        }
+        for worker in workers {
+            worker.abort();
+            let _ = worker.await;
+        }
+        Ok(())
+    }
+    fn tls_files(&self) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        let (cert, key) = match (&self.inner.config.tls_cert, &self.inner.config.tls_key) {
+            (Some(c), Some(k)) => (c.clone(), k.clone()),
+            (None, None) => {
+                let cert = self.inner.config.data_dir.join("dev-cert.pem");
+                let key = self.inner.config.data_dir.join("dev-key.pem");
+                if !cert.exists() && !key.exists() {
+                    let generated = rcgen::generate_simple_self_signed(vec![
+                        "localhost".into(),
+                        "127.0.0.1".into(),
+                    ])?;
+                    atomic_file(&key, generated.key_pair.serialize_pem().as_bytes())?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+                    }
+                    atomic_file(&cert, generated.cert.pem().as_bytes())?;
+                }
+                (cert, key)
+            }
+            _ => return Err("tls_cert and tls_key must be configured together".into()),
+        };
+        let pem = fs::read(&cert)?;
+        let der = rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_slice()))
+            .next()
+            .ok_or("certificate PEM contains no certificate")??;
+        eprintln!(
+            "TLS certificate DER SHA-256: {} ({})",
+            digest(der.as_ref()),
+            cert.display()
+        );
+        Ok((cert, key))
+    }
+    pub async fn load_capabilities(&self) -> Result<(), ApiError> {
+        let mut values = Vec::new();
+        for m in &self.inner.config.modules {
+            let output = tokio::time::timeout(
+                Duration::from_secs(10),
+                Command::new(&m.binary)
+                    .args(&m.args)
+                    .arg("describe")
+                    .output(),
+            )
+            .await
+            .map_err(|_| bad("module_timeout", "Module describe timed out"))?
+            .map_err(internal)?;
+            if !output.status.success() {
+                return Err(bad(
+                    "module_unavailable",
+                    format!("{} describe failed", m.adapter_id),
+                ));
+            }
+            let description: Value = strict_json::parse(&output.stdout).map_err(|_| {
+                bad(
+                    "module_protocol",
+                    "describe must return one JSON capability document",
+                )
+            })?;
+            if description["adapter_id"] != m.adapter_id
+                || description["adapter_version"] != m.adapter_version
+                || !description["wire_version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("1."))
+            {
+                return Err(bad(
+                    "module_protocol",
+                    "Module describe identity/version does not match startup configuration",
+                ));
+            }
+            let operations = description["operations"].as_array().ok_or_else(|| {
+                bad(
+                    "module_protocol",
+                    "Module describe operations must be an array",
+                )
+            })?;
+            for allowed in &m.operations {
+                if !operations.iter().any(|op| {
+                    op["operation_id"] == *allowed
+                        && op["operation_versions"]
+                            .as_array()
+                            .is_some_and(|v| v.contains(&json!(1)))
+                }) {
+                    return Err(bad(
+                        "unsupported",
+                        format!(
+                            "Configured operation {allowed} is not advertised by {}",
+                            m.adapter_id
+                        ),
+                    ));
+                }
+            }
+            values.push(json!({"adapter_id":m.adapter_id,"adapter_version":m.adapter_version,"allowed_operations":m.operations,"description":description}));
+        }
+        *self.inner.capabilities.lock().unwrap() = values;
+        Ok(())
+    }
+    fn authenticate(&self, headers: &HeaderMap) -> Result<Client, ApiError> {
+        let supplied = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or(ApiError {
+                status: StatusCode::UNAUTHORIZED,
+                code: "unauthorized",
+                message: "Bearer token required".into(),
+            })?;
+        for c in &self.inner.config.clients {
+            if constant_eq(c.token.as_bytes(), supplied.as_bytes()) {
+                return Ok(c.clone());
+            }
+        }
+        let db = self.inner.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT client,token,books FROM paired_clients")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(internal)?;
+        for row in rows {
+            let (id, token, books) = row.map_err(internal)?;
+            if constant_eq(token.as_bytes(), supplied.as_bytes()) {
+                return Ok(Client {
+                    client_id: id,
+                    token,
+                    book_ids: serde_json::from_str(&books).map_err(internal)?,
+                });
+            }
+        }
+        Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "unauthorized",
+            message: "Invalid bearer token".into(),
+        })
+    }
+    fn book_scope(&self, client: &Client, book: &str) -> Result<(), ApiError> {
+        if book.is_empty() || !client.book_ids.iter().any(|b| b == book) {
+            return Err(forbidden());
+        }
+        Ok(())
+    }
+    fn object_path(&self, hash: &str) -> PathBuf {
+        self.inner.config.data_dir.join("objects").join(hash)
+    }
+    fn validate_stored(&self, reference: &ArtifactRef) -> Result<(), ApiError> {
+        reference.validate()?;
+        let bytes = fs::read(self.object_path(&reference.sha256))
+            .map_err(|_| bad("artifact_unavailable", "Referenced bytes are unavailable"))?;
+        if bytes.len() as u64 != reference.byte_length || digest(&bytes) != reference.sha256 {
+            return Err(bad(
+                "artifact_integrity",
+                "Referenced size or digest mismatch",
+            ));
+        }
+        Ok(())
+    }
+    fn validate_grant(
+        &self,
+        db: &Connection,
+        client: &str,
+        book: &str,
+        reference: &ArtifactRef,
+    ) -> Result<(), ApiError> {
+        let stored:Option<String>=db.query_row("SELECT a.reference FROM artifacts a JOIN grants g ON a.hash=g.hash WHERE g.client=? AND g.book=? AND a.hash=?",params![client,book,reference.sha256],|r|r.get(0)).optional().map_err(internal)?;
+        let Some(stored) = stored else {
+            return Err(forbidden());
+        };
+        if serde_json::from_str::<ArtifactRef>(&stored).map_err(internal)? != *reference {
+            return Err(bad(
+                "artifact_reference_mismatch",
+                "Grant requires the complete reference tuple",
+            ));
+        }
+        self.validate_stored(reference)
+    }
+}
+async fn authorize(
+    State(host): State<Host>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    host.authenticate(request.headers())?;
+    Ok(next.run(request).await)
+}
+fn constant_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut v = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        v |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
+    }
+    v == 0
+}
+fn atomic_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), ApiError> {
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(internal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(internal)?;
+    }
+    file.write_all(bytes).map_err(internal)?;
+    file.sync_all().map_err(internal)?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(internal)?;
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(internal)?;
+    }
+    Ok(())
+}
+fn append_event(
+    db: &Connection,
+    id: &str,
+    mut event: Value,
+    retained: usize,
+) -> Result<(), ApiError> {
+    let seq: u64 = db
+        .query_row(
+            "SELECT next_sequence FROM executions WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let attempt_sequence: u64 = db
+        .query_row(
+            "SELECT attempt_next_sequence FROM executions WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if let Some(received) = event.get("sequence") {
+        if received.as_u64() != Some(attempt_sequence) {
+            return Err(bad(
+                "integrity_failure",
+                "Event sequence must remain attempt-local and monotonic",
+            ));
+        }
+    } else {
+        event["sequence"] = json!(attempt_sequence);
+    }
+    db.execute(
+        "INSERT INTO events VALUES(?,?,?)",
+        params![id, seq, event.to_string()],
+    )
+    .map_err(internal)?;
+    db.execute(
+        "UPDATE executions SET next_sequence=next_sequence+1,attempt_next_sequence=attempt_next_sequence+1 WHERE id=?",
+        [id],
+    )
+    .map_err(internal)?;
+    db.execute(
+        "DELETE FROM events WHERE execution=? AND sequence < ?",
+        params![id, seq.saturating_add(1).saturating_sub(retained as u64)],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+fn collect_refs(value: &Value, out: &mut Vec<ArtifactRef>) -> Result<(), ApiError> {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("sha256") && map.contains_key("byte_length") {
+                let reference: ArtifactRef = serde_json::from_value(value.clone())
+                    .map_err(|_| bad("invalid_artifact_ref", "Malformed artifact reference"))?;
+                reference.validate()?;
+                out.push(reference);
+            } else {
+                for v in map.values() {
+                    collect_refs(v, out)?;
+                }
+            }
+        }
+        Value::Array(values) => {
+            for v in values {
+                collect_refs(v, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairRequest {
+    pairing_token: String,
+    client_id: String,
+}
+async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, ApiError> {
+    let request: PairRequest = decode_json(&bytes)?;
+    let expected = host
+        .inner
+        .config
+        .pairing_token
+        .as_ref()
+        .ok_or_else(forbidden)?;
+    if !constant_eq(expected.as_bytes(), request.pairing_token.as_bytes())
+        || request.client_id.is_empty()
+    {
+        return Err(forbidden());
+    }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let mut db = host.inner.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    if tx
+        .query_row(
+            "SELECT value FROM metadata WHERE key='pairing_consumed'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict(
+            "pairing_consumed",
+            "One-time token has already been consumed",
+        ));
+    }
+    if host
+        .inner
+        .config
+        .clients
+        .iter()
+        .any(|c| c.client_id == request.client_id)
+    {
+        return Err(conflict("client_exists", "Client ID already configured"));
+    }
+    tx.execute(
+        "INSERT INTO paired_clients VALUES(?,?,?)",
+        params![
+            request.client_id,
+            token,
+            serde_json::to_string(&host.inner.config.pairing_book_ids).map_err(internal)?
+        ],
+    )
+    .map_err(internal)?;
+    tx.execute("INSERT INTO metadata VALUES('pairing_consumed','true')", [])
+        .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(
+        json!({"client_id":request.client_id,"token":token,"book_ids":host.inner.config.pairing_book_ids}),
+    ))
+}
+async fn capabilities(
+    State(host): State<Host>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    host.authenticate(&headers)?;
+    Ok(Json(
+        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes},"features":["durable_ledger","explicit_worker_lost_retry","cursor_snapshots","cas_cancel","scoped_artifacts","http_ranges","fenced_attempts"]}),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactQuery {
+    book_id: String,
+}
+fn hstr<'a>(headers: &'a HeaderMap, key: &str) -> Result<&'a str, ApiError> {
+    headers
+        .get(key)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| bad("artifact_metadata", format!("Missing {key}")))
+}
+async fn put_artifact(
+    State(host): State<Host>,
+    Path(hash): Path<String>,
+    Query(q): Query<ArtifactQuery>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let client = host.authenticate(&headers)?;
+    host.book_scope(&client, &q.book_id)?;
+    let reference = ArtifactRef {
+        schema_id: hstr(&headers, "x-artifact-schema-id")?.into(),
+        schema_version: hstr(&headers, "x-artifact-schema-version")?
+            .parse()
+            .map_err(|_| bad("artifact_metadata", "Invalid version"))?,
+        sha256: hash,
+        media_type: hstr(&headers, "x-artifact-media-type")?.into(),
+        byte_length: hstr(&headers, "x-artifact-byte-length")?
+            .parse()
+            .map_err(|_| bad("artifact_metadata", "Invalid byte length"))?,
+    };
+    reference.validate()?;
+    if bytes.len() as u64 != reference.byte_length || digest(&bytes) != reference.sha256 {
+        return Err(bad("artifact_integrity", "Upload size or SHA-256 mismatch"));
+    }
+    validate_json_artifact(&reference, &bytes)?;
+    let mut db = host.inner.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT reference FROM artifacts WHERE hash=?",
+            [&reference.sha256],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some(existing) = existing {
+        if serde_json::from_str::<ArtifactRef>(&existing).map_err(internal)? != reference {
+            return Err(conflict(
+                "artifact_metadata_conflict",
+                "Bytes already registered under a different reference",
+            ));
+        }
+        host.validate_stored(&reference)?;
+    } else {
+        atomic_file(&host.object_path(&reference.sha256), &bytes)?;
+        tx.execute(
+            "INSERT INTO artifacts VALUES(?,?)",
+            params![
+                reference.sha256,
+                serde_json::to_string(&reference).map_err(internal)?
+            ],
+        )
+        .map_err(internal)?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO grants VALUES(?,?,?)",
+        params![client.client_id, q.book_id, reference.sha256],
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(json!({"artifact":reference})))
+}
+fn validate_json_artifact(reference: &ArtifactRef, bytes: &[u8]) -> Result<(), ApiError> {
+    if reference.media_type == "application/json" || reference.media_type.ends_with("+json") {
+        let v: Value = strict_json::parse(bytes)
+            .map_err(|_| bad("artifact_json", "Artifact must contain valid JSON"))?;
+        if v["schema_id"] != reference.schema_id || v["schema_version"] != reference.schema_version
+        {
+            return Err(bad(
+                "artifact_schema",
+                "JSON schema identity must match reference",
+            ));
+        }
+        if canonical(&v)? != bytes {
+            return Err(bad(
+                "artifact_canonical",
+                "JSON artifacts must use RFC 8785 canonical bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+async fn get_artifact(
+    State(host): State<Host>,
+    Path(hash): Path<String>,
+    Query(q): Query<ArtifactQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let client = host.authenticate(&headers)?;
+    host.book_scope(&client, &q.book_id)?;
+    if !valid_hash(&hash) {
+        return Err(missing());
+    }
+    let reference: ArtifactRef = {
+        let db = host.inner.db.lock().unwrap();
+        let value:Option<String>=db.query_row("SELECT a.reference FROM artifacts a JOIN grants g ON a.hash=g.hash WHERE g.client=? AND g.book=? AND a.hash=?",params![client.client_id,q.book_id,hash],|r|r.get(0)).optional().map_err(internal)?;
+        serde_json::from_str(&value.ok_or_else(missing)?).map_err(internal)?
+    };
+    host.validate_stored(&reference)?;
+    let bytes = fs::read(host.object_path(&hash)).map_err(internal)?;
+    let range = headers
+        .get(header::RANGE)
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| bad("invalid_range", "Invalid Range header"))
+        })
+        .transpose()?;
+    let mut response = if let Some(range) = range {
+        let (start, end) = parse_range(range, bytes.len()).map_err(|_| ApiError {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            code: "invalid_range",
+            message: "Unsatisfiable single byte range".into(),
+        })?;
+        let mut r = (StatusCode::PARTIAL_CONTENT, bytes[start..=end].to_vec()).into_response();
+        r.headers_mut().insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{}", bytes.len())
+                .parse()
+                .map_err(internal)?,
+        );
+        r
+    } else {
+        bytes.into_response()
+    };
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        reference.media_type.parse().map_err(internal)?,
+    );
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(header::ETAG, format!("\"{hash}\"").parse().unwrap());
+    Ok(response)
+}
+fn parse_range(value: &str, length: usize) -> Result<(usize, usize), ()> {
+    let s = value.strip_prefix("bytes=").ok_or(())?;
+    if s.contains(',') || length == 0 {
+        return Err(());
+    }
+    let (a, b) = s.split_once('-').ok_or(())?;
+    if a.is_empty() {
+        let n: usize = b.parse().map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        return Ok((length.saturating_sub(n), length - 1));
+    }
+    let start: usize = a.parse().map_err(|_| ())?;
+    let end = if b.is_empty() {
+        length - 1
+    } else {
+        b.parse::<usize>().map_err(|_| ())?.min(length - 1)
+    };
+    if start >= length || start > end {
+        return Err(());
+    }
+    Ok((start, end))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitRequest {
+    execution_id: String,
+    book_id: String,
+    request: Value,
+}
+fn validate_request(request: &Value) -> Result<(Vec<ArtifactRef>, String, String), ApiError> {
+    strict_json::safe_numbers(request).map_err(|e| bad("invalid_input", e))?;
+    let object = request
+        .as_object()
+        .ok_or_else(|| bad("invalid_request", "Request must be an object"))?;
+    let allowed = [
+        "operation_id",
+        "operation_version",
+        "payload",
+        "input_artifacts",
+        "required_features",
+        "execution_profile",
+    ];
+    if object.len() != allowed.len()
+        || object.keys().any(|k| !allowed.contains(&k.as_str()))
+        || allowed.iter().any(|k| !object.contains_key(*k))
+    {
+        return Err(bad(
+            "invalid_request",
+            "Request requires exactly the v1 request fields",
+        ));
+    }
+    let operation = request["operation_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("invalid_request", "operation_id required"))?;
+    if request["operation_version"] != 1 || !request["payload"].is_object() {
+        return Err(bad(
+            "unsupported",
+            "Only operation version 1 and object payloads supported",
+        ));
+    }
+    let features = request["required_features"]
+        .as_array()
+        .ok_or_else(|| bad("invalid_request", "required_features must be an array"))?;
+    if !features.is_empty() {
+        return Err(bad(
+            "unsupported",
+            "This host does not negotiate processor required_features; no fallback is allowed",
+        ));
+    }
+    let refs: Vec<ArtifactRef> = serde_json::from_value(request["input_artifacts"].clone())
+        .map_err(|_| {
+            bad(
+                "invalid_request",
+                "input_artifacts must contain full references",
+            )
+        })?;
+    let grants: HashSet<_> = refs.iter().cloned().collect();
+    if grants.len() != refs.len() {
+        return Err(bad("invalid_request", "Duplicate input artifact grants"));
+    }
+    for reference in &refs {
+        reference.validate()?;
+    }
+    let profile = request["execution_profile"]
+        .as_object()
+        .ok_or_else(|| bad("invalid_profile", "execution_profile must be an object"))?;
+    let pkeys = [
+        "profile_id",
+        "adapter_id",
+        "adapter_version",
+        "model_assets",
+        "settings",
+    ];
+    if profile.len() != pkeys.len()
+        || profile.keys().any(|k| !pkeys.contains(&k.as_str()))
+        || !request["execution_profile"]["settings"].is_object()
+        || !request["execution_profile"]["model_assets"].is_array()
+    {
+        return Err(bad(
+            "invalid_profile",
+            "Explicit profile identity, model assets and settings required",
+        ));
+    }
+    for field in ["profile_id", "adapter_id", "adapter_version"] {
+        if !request["execution_profile"][field]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(bad("invalid_profile", "Profile identity strings required"));
+        }
+    }
+    let adapter = request["execution_profile"]["adapter_id"].as_str().unwrap();
+    let mut payload_refs = vec![];
+    collect_refs(&request["payload"], &mut payload_refs)?;
+    collect_refs(
+        &request["execution_profile"]["model_assets"],
+        &mut payload_refs,
+    )?;
+    if payload_refs.iter().any(|r| !grants.contains(r)) {
+        return Err(bad(
+            "undeclared_artifact",
+            "Payload and model references require explicit input grants",
+        ));
+    }
+    Ok((refs, operation.into(), adapter.into()))
+}
+async fn submit(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let request: SubmitRequest = decode_json(&bytes)?;
+    let client = host.authenticate(&headers)?;
+    host.submit_for(&client, request).map(Json)
+}
+impl Host {
+    fn submit_for(&self, client: &Client, request: SubmitRequest) -> Result<Value, ApiError> {
+        self.book_scope(client, &request.book_id)?;
+        if request.execution_id.is_empty() || request.execution_id.len() > 256 {
+            return Err(bad(
+                "invalid_execution_id",
+                "execution_id length must be 1..256",
+            ));
+        }
+        let (refs, operation, adapter) = validate_request(&request.request)?;
+        let module = self
+            .inner
+            .config
+            .modules
+            .iter()
+            .find(|m| m.adapter_id == adapter && m.operations.contains(&operation))
+            .ok_or_else(|| {
+                bad(
+                    "unsupported",
+                    "No configured adapter implements the requested operation",
+                )
+            })?;
+        if request.request["execution_profile"]["adapter_version"] != module.adapter_version {
+            return Err(bad(
+                "unsupported_profile",
+                "Adapter version does not match installed module; no fallback",
+            ));
+        }
+        let canonical = String::from_utf8(canonical(&request.request)?).map_err(internal)?;
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT client,book,request FROM executions WHERE id=?",
+                [&request.execution_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some((owner, book, old)) = existing {
+            if owner != client.client_id || book != request.book_id {
+                return Err(forbidden());
+            }
+            if old != canonical {
+                return Err(conflict(
+                    "execution_conflict",
+                    "execution_id is already bound to a different immutable request",
+                ));
+            }
+            return execution_envelope(
+                &tx,
+                &request.execution_id,
+                None,
+                self.inner.config.retained_events,
+            );
+        }
+        let granted: HashSet<_> = refs.iter().cloned().collect();
+        for reference in &refs {
+            self.validate_grant(&tx, &client.client_id, &request.book_id, reference)?;
+            if reference.media_type == "application/json" || reference.media_type.ends_with("+json")
+            {
+                let v: Value = serde_json::from_slice(
+                    &fs::read(self.object_path(&reference.sha256)).map_err(internal)?,
+                )
+                .map_err(internal)?;
+                let mut nested = vec![];
+                collect_refs(&v, &mut nested)?;
+                if nested.iter().any(|r| !granted.contains(r)) {
+                    return Err(bad(
+                        "undeclared_artifact",
+                        "Transitive artifact dependencies require explicit grants",
+                    ));
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO executions(id,client,book,request,status) VALUES(?,?,?,?,'queued')",
+            params![
+                request.execution_id,
+                client.client_id,
+                request.book_id,
+                canonical
+            ],
+        )
+        .map_err(internal)?;
+        let envelope = execution_envelope(
+            &tx,
+            &request.execution_id,
+            None,
+            self.inner.config.retained_events,
+        )?;
+        tx.commit().map_err(internal)?;
+        Ok(envelope)
+    }
+}
+fn assert_owner(db: &Connection, client: &Client, id: &str) -> Result<(), ApiError> {
+    let owner: Option<(String, String)> = db
+        .query_row("SELECT client,book FROM executions WHERE id=?", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(internal)?;
+    let Some((owner, book)) = owner else {
+        return Err(missing());
+    };
+    if owner != client.client_id || !client.book_ids.contains(&book) {
+        return Err(missing());
+    }
+    Ok(())
+}
+fn execution_envelope(
+    db: &Connection,
+    id: &str,
+    cursor: Option<u64>,
+    retained: usize,
+) -> Result<Value, ApiError> {
+    let(status,revision,attempt,fence,lease,next_sequence,result,error,request):(String,u64,u32,u64,u64,u64,Option<String>,Option<String>,String)=db.query_row("SELECT status,revision,attempt,fence,lease,next_sequence,result,error,request FROM executions WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).map_err(internal)?;
+    let attempt_sequence: u64 = db
+        .query_row(
+            "SELECT attempt_next_sequence FROM executions WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let earliest = next_sequence.saturating_sub(retained as u64);
+    let expired = cursor.is_some_and(|c| c < earliest);
+    let start = if expired {
+        earliest
+    } else {
+        cursor.unwrap_or(earliest)
+    };
+    let mut stmt = db
+        .prepare("SELECT event FROM events WHERE execution=? AND sequence>=? ORDER BY sequence")
+        .map_err(internal)?;
+    let events = stmt
+        .query_map(params![id, start], |r| r.get::<_, String>(0))
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?
+        .into_iter()
+        .map(dbjson)
+        .collect::<Vec<_>>();
+    let mut snapshot = json!({"execution_id":id,"request_digest":digest(request.as_bytes()),"state":if status=="worker_lost"{"failed"}else{&status},"last_sequence":attempt_sequence as i64-1,"fence":fence,"events":events});
+    if attempt > 0 {
+        snapshot["attempt_id"] = json!(format!("{id}-attempt-{attempt}"));
+    }
+    if status == "running" {
+        snapshot["lease_expires_at_ms"] = json!(lease * 1000);
+    }
+    if let Some(r) = result {
+        snapshot["result"] = dbjson(r);
+    }
+    if let Some(e) = error {
+        snapshot["error"] = dbjson(e);
+    }
+    Ok(
+        json!({"revision":revision,"cursor_expired":expired,"next_cursor":next_sequence,"snapshot":snapshot}),
+    )
+}
+async fn snapshot(
+    State(host): State<Host>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = host.authenticate(&headers)?;
+    let db = host.inner.db.lock().unwrap();
+    assert_owner(&db, &client, &id)?;
+    execution_envelope(&db, &id, None, host.inner.config.retained_events).map(Json)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObserveQuery {
+    cursor: Option<u64>,
+}
+async fn observe(
+    State(host): State<Host>,
+    Path(id): Path<String>,
+    Query(q): Query<ObserveQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = host.authenticate(&headers)?;
+    let db = host.inner.db.lock().unwrap();
+    assert_owner(&db, &client, &id)?;
+    execution_envelope(&db, &id, q.cursor, host.inner.config.retained_events).map(Json)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlRequest {
+    command_id: String,
+    expected_revision: u64,
+    action: String,
+}
+async fn control(
+    State(host): State<Host>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let request: ControlRequest = decode_json(&bytes)?;
+    let client = host.authenticate(&headers)?;
+    host.control_for(&client, &id, request).map(Json)
+}
+impl Host {
+    fn control_for(
+        &self,
+        client: &Client,
+        id: &str,
+        request: ControlRequest,
+    ) -> Result<Value, ApiError> {
+        if request.command_id.is_empty() {
+            return Err(bad("invalid_command", "command_id required"));
+        }
+        let canonical = canonical(
+            &json!({"expected_revision":request.expected_revision,"action":request.action}),
+        )?;
+        let canonical = String::from_utf8(canonical).map_err(internal)?;
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        assert_owner(&tx, client, id)?;
+        let prior: Option<(String, String)> = tx
+            .query_row(
+                "SELECT request,response FROM commands WHERE execution=? AND command_id=?",
+                params![id, request.command_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some((prior, response)) = prior {
+            if prior != canonical {
+                return Err(conflict(
+                    "command_conflict",
+                    "command_id already bound to different control",
+                ));
+            }
+            return Ok(dbjson(response));
+        }
+        let (status, revision, attempt): (String, u64, u32) = tx
+            .query_row(
+                "SELECT status,revision,attempt FROM executions WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(internal)?;
+        if request.expected_revision != revision {
+            return Err(conflict(
+                "revision_conflict",
+                "Expected revision is stale; observe current snapshot",
+            ));
+        }
+        match request.action.as_str() {
+            "cancel" => {
+                if status != "queued" && status != "running" {
+                    return Err(conflict(
+                        "terminal_execution",
+                        "Only queued/running executions can be cancelled",
+                    ));
+                }
+                let error =
+                    json!({"code":"cancelled","message":"Cancelled by owner","retryable":false});
+                tx.execute("UPDATE executions SET status='cancelled',revision=revision+1,fence=fence+1,lease=0,error=? WHERE id=?",params![error.to_string(),id]).map_err(internal)?;
+                append_event(
+                    &tx,
+                    id,
+                    json!({"execution_id":id,"attempt_id":format!("{id}-attempt-{}",attempt.max(1)),"type":"cancelled","error":error}),
+                    self.inner.config.retained_events,
+                )?;
+            }
+            "retry" => {
+                if status != "worker_lost" && status != "failed" {
+                    return Err(conflict(
+                        "retry_not_allowed",
+                        "Only failed/worker_lost executions may be retried explicitly",
+                    ));
+                }
+                let error: Option<String> = tx
+                    .query_row("SELECT error FROM executions WHERE id=?", [id], |r| {
+                        r.get(0)
+                    })
+                    .map_err(internal)?;
+                if !error.map(dbjson).is_some_and(|e| e["retryable"] == true) {
+                    return Err(conflict("retry_not_allowed", "Failure is not retryable"));
+                }
+                if attempt >= self.inner.config.max_attempts {
+                    return Err(conflict(
+                        "attempt_limit",
+                        "Configured attempt limit reached",
+                    ));
+                }
+                tx.execute("UPDATE executions SET status='queued',revision=revision+1,result=NULL,error=NULL,lease=0 WHERE id=?",[id]).map_err(internal)?;
+            }
+            _ => {
+                return Err(bad(
+                    "unsupported_control",
+                    "Supported controls are cancel and retry",
+                ));
+            }
+        }
+        let response = execution_envelope(&tx, id, None, self.inner.config.retained_events)?;
+        tx.execute(
+            "INSERT INTO commands VALUES(?,?,?,?)",
+            params![id, request.command_id, canonical, response.to_string()],
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        Ok(response)
+    }
+    pub fn start_workers(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = vec![];
+        for _ in 0..self.inner.config.workers {
+            let host = self.clone();
+            handles.push(tokio::spawn(async move {
+                loop {
+                    match host.claim_next() {
+                        Ok(Some(claim)) => {
+                            let id = claim.id.clone();
+                            let fence = claim.fence;
+                            if let Err(error) = host.execute(claim).await {
+                                let _ = host.fail_attempt(
+                                    &id,
+                                    fence,
+                                    portable_error(error.code),
+                                    &error.message,
+                                    error.code == "unavailable",
+                                );
+                            }
+                        }
+                        Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+                        Err(e) => {
+                            eprintln!("worker ledger error: {e}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        handles
+    }
+    fn claim_next(&self) -> Result<Option<Claim>, ApiError> {
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        let row:Option<(String,String,String,String,u32,u64)>=tx.query_row("SELECT id,client,book,request,attempt,fence FROM executions WHERE status='queued' ORDER BY rowid LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(internal)?;
+        let Some((id, client, book, request, attempt, fence)) = row else {
+            return Ok(None);
+        };
+        let attempt = attempt + 1;
+        let fence = fence + 1;
+        tx.execute("UPDATE executions SET status='running',revision=revision+1,attempt_next_sequence=0,attempt=?,fence=?,lease=? WHERE id=?",params![attempt,fence,now()+self.inner.config.lease_seconds,id]).map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        Ok(Some(Claim {
+            id,
+            client,
+            book,
+            request: dbjson(request),
+            attempt,
+            fence,
+        }))
+    }
+    fn renew(&self, id: &str, fence: u64) -> Result<bool, ApiError> {
+        let db = self.inner.db.lock().unwrap();
+        Ok(db.execute("UPDATE executions SET lease=? WHERE id=? AND fence=? AND status='running' AND lease>?",params![now()+self.inner.config.lease_seconds,id,fence,now()]).map_err(internal)?==1)
+    }
+    fn fail_attempt(
+        &self,
+        id: &str,
+        fence: u64,
+        code: &str,
+        message: &str,
+        retryable: bool,
+    ) -> Result<(), ApiError> {
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        let attempt: Option<u32> = tx
+            .query_row(
+                "SELECT attempt FROM executions WHERE id=? AND fence=? AND status='running'",
+                params![id, fence],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some(attempt) = attempt else {
+            return Ok(());
+        };
+        let error = json!({"code":portable_error(code),"message":message,"retryable":retryable});
+        tx.execute(
+            "UPDATE executions SET status=?,revision=revision+1,error=?,lease=0 WHERE id=?",
+            params![
+                if code == "worker_lost" {
+                    "worker_lost"
+                } else {
+                    "failed"
+                },
+                error.to_string(),
+                id
+            ],
+        )
+        .map_err(internal)?;
+        append_event(
+            &tx,
+            id,
+            json!({"execution_id":id,"attempt_id":format!("{id}-attempt-{attempt}"),"type":"failed","error":error}),
+            self.inner.config.retained_events,
+        )?;
+        tx.commit().map_err(internal)
+    }
+}
+struct Claim {
+    id: String,
+    client: String,
+    book: String,
+    request: Value,
+    attempt: u32,
+    fence: u64,
+}
+impl Host {
+    async fn execute(&self, claim: Claim) -> Result<(), ApiError> {
+        let (_, _, adapter) = validate_request(&claim.request)?;
+        let module = self
+            .inner
+            .config
+            .modules
+            .iter()
+            .find(|m| m.adapter_id == adapter)
+            .unwrap()
+            .clone();
+        let attempt_id = format!("{}-attempt-{}", claim.id, claim.attempt);
+        let store = self.inner.config.data_dir.join("attempts").join(format!(
+            "{}-{}",
+            digest(claim.id.as_bytes()),
+            claim.fence
+        ));
+        fs::create_dir_all(store.join("objects")).map_err(internal)?;
+        let refs: Vec<ArtifactRef> =
+            serde_json::from_value(claim.request["input_artifacts"].clone()).map_err(internal)?;
+        for reference in &refs {
+            self.validate_stored(reference)?;
+            atomic_file(
+                &store.join("objects").join(&reference.sha256),
+                &fs::read(self.object_path(&reference.sha256)).map_err(internal)?,
+            )?;
+        }
+        let invocation =
+            json!({"execution_id":claim.id,"attempt_id":attempt_id,"request":claim.request});
+        let mut child = Command::new(&module.binary)
+            .args(&module.args)
+            .arg("execute")
+            .arg("--store")
+            .arg(&store)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(internal)?;
+        let mut stdin = child.stdin.take().unwrap();
+        let input = canonical(&invocation)?;
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let diagnostic_path = store.join("diagnostics.log");
+        tokio::spawn(async move {
+            // Drain continuously; cap retained diagnostics so a module cannot exhaust host memory.
+            let mut retained = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(64 * 1024usize - retained.len());
+                        retained.extend_from_slice(&buffer[..keep]);
+                    }
+                }
+            }
+            let _ = atomic_file(&diagnostic_path, &retained);
+        });
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = Vec::new();
+        let mut expected = 0u64;
+        let mut terminal: Option<Value> = None;
+        let mut renew = tokio::time::interval(Duration::from_millis(250));
+        let deadline = tokio::time::sleep(Duration::from_secs(300));
+        tokio::pin!(deadline);
+        loop {
+            let next = async {
+                loop {
+                    let mut byte = [0u8; 1];
+                    match stdout.read(&mut byte).await {
+                        Ok(0) => return Ok(line.len()),
+                        Ok(_) => {
+                            line.push(byte[0]);
+                            if line.len() > 1024 * 1024 {
+                                return Err(bad(
+                                    "resource_exhausted",
+                                    "Processor event exceeds 1 MiB",
+                                ));
+                            }
+                            if byte[0] == b'\n' {
+                                return Ok(line.len());
+                            }
+                        }
+                        Err(e) => return Err(internal(e)),
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _=&mut deadline=>{let _=child.kill().await;return Err(bad("resource_exhausted","Processor exceeded 300-second wall limit"));},
+                _=renew.tick()=>{
+                    if !self.renew(&claim.id,claim.fence)? {let _=child.kill().await;self.fail_attempt(&claim.id,claim.fence,"unavailable","Attempt lease expired; worker lost",true)?;return Ok(());}
+                    continue;
+                },
+                read=next=>{
+                    if read?==0 {break;}
+                    let event:Value=strict_json::parse(&line).map_err(|_|bad("integrity_failure","Processor stdout must contain only JSON Lines events"))?;
+                    line.clear();
+                    validate_event(&event,&claim.id,&attempt_id,expected)?;expected+=1;
+                    let kind=event["type"].as_str().unwrap();
+                    if terminal.is_some(){let _=child.kill().await;return Err(bad("integrity_failure","Events after terminal processor event"));}
+                    if ["completed","failed","cancelled"].contains(&kind){terminal=Some(event);}
+                    else {self.publish(&claim,&store,event)?;}
+                }
+            }
+        }
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .map_err(|_| bad("unavailable", "Processor did not exit after closing stdout"))?
+            .map_err(internal)?;
+        let event = terminal.ok_or_else(|| {
+            bad(
+                "integrity_failure",
+                "Processor exited without a terminal event",
+            )
+        })?;
+        if !status.success() && event["type"] == "completed" {
+            return Err(bad(
+                "unavailable",
+                "Processor claimed completion but exited unsuccessfully",
+            ));
+        }
+        self.publish(&claim, &store, event)?;
+        // Objects are durable in the host before deleting the isolated attempt store.
+        let _ = fs::remove_dir_all(&store);
+        Ok(())
+    }
+    fn publish(
+        &self,
+        claim: &Claim,
+        store: &std::path::Path,
+        event: Value,
+    ) -> Result<(), ApiError> {
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        let current: Option<(u64, String, u64)> = tx
+            .query_row(
+                "SELECT fence,status,lease FROM executions WHERE id=?",
+                [&claim.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        if !current.is_some_and(|(f, s, l)| f == claim.fence && s == "running" && l > now()) {
+            return Err(conflict(
+                "stale_fence",
+                "Attempt no longer owns a live lease",
+            ));
+        }
+        let kind = event["type"].as_str().unwrap_or("");
+        let input_refs: Vec<ArtifactRef> =
+            serde_json::from_value(claim.request["input_artifacts"].clone()).map_err(internal)?;
+        let granted: HashSet<ArtifactRef> = input_refs.iter().cloned().collect();
+        if kind == "completed" {
+            validate_result(&event["result"], &claim.request, &granted)?;
+        }
+        let mut references = vec![];
+        collect_refs(&event, &mut references)?;
+        let mut context = ImportContext {
+            db: &tx,
+            claim,
+            store,
+            granted: &granted,
+            seen: HashSet::new(),
+        };
+        for reference in references {
+            self.import_ref(&mut context, &reference, 0)?;
+        }
+        if kind == "audio_chunk" && event["durability"] != "committed" {
+            return Err(bad(
+                "unsupported",
+                "Host publishes only durable committed chunks",
+            ));
+        }
+        match kind {
+            "completed" => {
+                tx.execute("UPDATE executions SET status='completed',revision=revision+1,result=?,error=NULL,lease=0 WHERE id=?",params![event["result"].to_string(),claim.id]).map_err(internal)?;
+            }
+            "failed" | "cancelled" => {
+                tx.execute(
+                    "UPDATE executions SET status=?,revision=revision+1,error=?,lease=0 WHERE id=?",
+                    params![kind, event["error"].to_string(), claim.id],
+                )
+                .map_err(internal)?;
+            }
+            _ => {}
+        }
+        append_event(&tx, &claim.id, event, self.inner.config.retained_events)?;
+        tx.commit().map_err(internal)
+    }
+    fn import_ref(
+        &self,
+        context: &mut ImportContext<'_>,
+        reference: &ArtifactRef,
+        depth: usize,
+    ) -> Result<(), ApiError> {
+        reference.validate()?;
+        if depth > 64 || context.seen.len() > 10000 {
+            return Err(bad(
+                "resource_exhausted",
+                "Artifact dependency graph exceeds host limits",
+            ));
+        }
+        if !context.seen.insert(reference.clone()) {
+            return Ok(());
+        }
+        if context.granted.contains(reference) {
+            return self.validate_grant(
+                context.db,
+                &context.claim.client,
+                &context.claim.book,
+                reference,
+            );
+        }
+        let path = context.store.join("objects").join(&reference.sha256);
+        let metadata = fs::symlink_metadata(&path).map_err(|_| {
+            bad(
+                "integrity_failure",
+                "Processor referenced missing output bytes",
+            )
+        })?;
+        if !metadata.file_type().is_file()
+            || metadata.len() > self.inner.config.max_artifact_bytes as u64
+        {
+            return Err(bad(
+                "integrity_failure",
+                "Output must be a bounded regular file",
+            ));
+        }
+        let bytes = fs::read(&path).map_err(internal)?;
+        if bytes.len() as u64 != reference.byte_length || digest(&bytes) != reference.sha256 {
+            return Err(bad(
+                "integrity_failure",
+                "Processor output digest/size mismatch",
+            ));
+        }
+        validate_json_artifact(reference, &bytes)?;
+        if reference.media_type == "application/json" || reference.media_type.ends_with("+json") {
+            let value: Value = serde_json::from_slice(&bytes).map_err(internal)?;
+            let mut refs = vec![];
+            collect_refs(&value, &mut refs)?;
+            for nested in refs {
+                self.import_ref(context, &nested, depth + 1)?;
+            }
+        }
+        let prior: Option<String> = context
+            .db
+            .query_row(
+                "SELECT reference FROM artifacts WHERE hash=?",
+                [&reference.sha256],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some(prior) = prior {
+            if serde_json::from_str::<ArtifactRef>(&prior).map_err(internal)? != *reference {
+                return Err(bad(
+                    "integrity_failure",
+                    "Output conflicts with registered reference metadata",
+                ));
+            }
+            self.validate_stored(reference)?;
+        } else {
+            atomic_file(&self.object_path(&reference.sha256), &bytes)?;
+            context
+                .db
+                .execute(
+                    "INSERT INTO artifacts VALUES(?,?)",
+                    params![
+                        reference.sha256,
+                        serde_json::to_string(reference).map_err(internal)?
+                    ],
+                )
+                .map_err(internal)?;
+        }
+        context
+            .db
+            .execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,?,?)",
+                params![context.claim.client, context.claim.book, reference.sha256],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+}
+struct ImportContext<'a> {
+    db: &'a Connection,
+    claim: &'a Claim,
+    store: &'a std::path::Path,
+    granted: &'a HashSet<ArtifactRef>,
+    seen: HashSet<ArtifactRef>,
+}
+fn closed_object<'a>(
+    v: &'a Value,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>, ApiError> {
+    let m = v
+        .as_object()
+        .ok_or_else(|| bad("integrity_failure", "Expected protocol object"))?;
+    if required.iter().any(|k| !m.contains_key(*k))
+        || m.keys()
+            .any(|k| !required.contains(&k.as_str()) && !optional.contains(&k.as_str()))
+    {
+        return Err(bad(
+            "integrity_failure",
+            "Protocol object fields do not match v1 shape",
+        ));
+    }
+    Ok(m)
+}
+fn validate_error(error: &Value) -> Result<(), ApiError> {
+    closed_object(error, &["code", "message", "retryable"], &[])?;
+    if !error["code"].as_str().is_some_and(|c| {
+        [
+            "unsupported",
+            "invalid_input",
+            "conflict",
+            "resource_exhausted",
+            "unavailable",
+            "integrity_failure",
+            "cancelled",
+        ]
+        .contains(&c)
+    }) || !error["message"].as_str().is_some_and(|s| !s.is_empty())
+        || !error["retryable"].is_boolean()
+    {
+        return Err(bad("integrity_failure", "Invalid typed processor error"));
+    }
+    Ok(())
+}
+fn validate_event(event: &Value, id: &str, attempt: &str, sequence: u64) -> Result<(), ApiError> {
+    if event["execution_id"] != id
+        || event["attempt_id"] != attempt
+        || event["sequence"] != sequence
+    {
+        return Err(bad(
+            "integrity_failure",
+            "Processor event identity or sequence mismatch",
+        ));
+    }
+    let base = ["execution_id", "attempt_id", "sequence", "type"];
+    match event["type"].as_str().unwrap_or("") {
+        "progress" => {
+            let required = [base.as_slice(), &["done", "total"]].concat();
+            closed_object(event, &required, &["message"])?;
+            if event["done"].as_u64().is_none() || event["total"].as_u64().is_none() {
+                return Err(bad("integrity_failure", "Progress counts must be unsigned"));
+            }
+        }
+        "artifact" => {
+            let required = [base.as_slice(), &["artifact"]].concat();
+            closed_object(event, &required, &[])?;
+            let reference: ArtifactRef = serde_json::from_value(event["artifact"].clone())
+                .map_err(|_| {
+                    bad(
+                        "integrity_failure",
+                        "Artifact event requires a full artifact reference",
+                    )
+                })?;
+            reference.validate()?;
+        }
+        "audio_chunk" => {
+            let required = [
+                base.as_slice(),
+                &[
+                    "audio",
+                    "sample_range",
+                    "channels",
+                    "encoding",
+                    "durability",
+                ],
+            ]
+            .concat();
+            closed_object(event, &required, &[])?;
+            let audio: ArtifactRef =
+                serde_json::from_value(event["audio"].clone()).map_err(|_| {
+                    bad(
+                        "integrity_failure",
+                        "Audio event requires a full audio reference",
+                    )
+                })?;
+            audio.validate()?;
+            if audio.schema_id != "whisperbook.audio_bytes" {
+                return Err(bad(
+                    "integrity_failure",
+                    "Audio chunk must reference audio_bytes",
+                ));
+            }
+            let range = &event["sample_range"];
+            closed_object(range, &["start_frame", "end_frame", "sample_rate"], &[])?;
+            if !range["start_frame"]
+                .as_u64()
+                .zip(range["end_frame"].as_u64())
+                .is_some_and(|(a, b)| a <= b)
+                || !range["sample_rate"].as_u64().is_some_and(|v| v > 0)
+                || !event["channels"].as_u64().is_some_and(|v| v > 0)
+                || !["pcm_s16le", "wav"].contains(&event["encoding"].as_str().unwrap_or(""))
+            {
+                return Err(bad("integrity_failure", "Invalid audio chunk framing"));
+            }
+        }
+        "completed" => {
+            let required = [base.as_slice(), &["result"]].concat();
+            closed_object(event, &required, &[])?;
+        }
+        "failed" | "cancelled" => {
+            let required = [base.as_slice(), &["error"]].concat();
+            closed_object(event, &required, &[])?;
+            validate_error(&event["error"])?;
+            if event["type"] == "cancelled" && event["error"]["code"] != "cancelled" {
+                return Err(bad(
+                    "integrity_failure",
+                    "Cancelled event requires cancelled error",
+                ));
+            }
+        }
+        _ => return Err(bad("integrity_failure", "Unknown processor event type")),
+    }
+    Ok(())
+}
+fn validate_result(
+    result: &Value,
+    request: &Value,
+    granted: &HashSet<ArtifactRef>,
+) -> Result<(), ApiError> {
+    closed_object(
+        result,
+        &[
+            "input_dependencies",
+            "output_refs",
+            "coverage",
+            "implementation_provenance",
+            "quality_observations",
+        ],
+        &[],
+    )?;
+    let deps: Vec<ArtifactRef> = serde_json::from_value(result["input_dependencies"].clone())
+        .map_err(|_| {
+            bad(
+                "integrity_failure",
+                "Result input_dependencies must be references",
+            )
+        })?;
+    if deps.iter().any(|r| !granted.contains(r)) {
+        return Err(bad(
+            "integrity_failure",
+            "Result claims undeclared input dependency",
+        ));
+    }
+    let _: Vec<ArtifactRef> = serde_json::from_value(result["output_refs"].clone())
+        .map_err(|_| bad("integrity_failure", "Result output_refs must be references"))?;
+    closed_object(
+        &result["coverage"],
+        &["status"],
+        &["source_ranges", "missing_ranges"],
+    )?;
+    if !["partial", "complete"].contains(&result["coverage"]["status"].as_str().unwrap_or(""))
+        || !result["quality_observations"].is_array()
+    {
+        return Err(bad(
+            "integrity_failure",
+            "Invalid result coverage or quality observations",
+        ));
+    }
+    for key in ["source_ranges", "missing_ranges"] {
+        if let Some(value) = result["coverage"].get(key) {
+            let ranges = value
+                .as_array()
+                .ok_or_else(|| bad("integrity_failure", "Coverage ranges must be arrays"))?;
+            for range in ranges {
+                closed_object(range, &["start", "end"], &[])?;
+                if !range["start"]
+                    .as_u64()
+                    .zip(range["end"].as_u64())
+                    .is_some_and(|(a, b)| a <= b)
+                {
+                    return Err(bad(
+                        "integrity_failure",
+                        "Coverage ranges must be unsigned and half-open",
+                    ));
+                }
+            }
+        }
+    }
+    for observation in result["quality_observations"].as_array().unwrap() {
+        closed_object(observation, &["code", "message", "severity"], &[])?;
+        if !observation["code"].as_str().is_some_and(|s| !s.is_empty())
+            || !observation["message"].is_string()
+            || !["info", "warning", "error"]
+                .contains(&observation["severity"].as_str().unwrap_or(""))
+        {
+            return Err(bad("integrity_failure", "Invalid quality observation"));
+        }
+    }
+    let provenance = &result["implementation_provenance"];
+    closed_object(
+        provenance,
+        &[
+            "adapter_id",
+            "adapter_version",
+            "execution_profile",
+            "diagnostic",
+        ],
+        &[],
+    )?;
+    if provenance["execution_profile"] != request["execution_profile"]
+        || provenance["adapter_id"] != request["execution_profile"]["adapter_id"]
+        || provenance["adapter_version"] != request["execution_profile"]["adapter_version"]
+        || !provenance["diagnostic"].is_boolean()
+    {
+        return Err(bad(
+            "integrity_failure",
+            "Result provenance does not match exact requested profile",
+        ));
+    }
+    Ok(())
+}
+
+fn portable_error(code: &str) -> &str {
+    match code {
+        "unsupported" | "invalid_input" | "conflict" | "resource_exhausted" | "unavailable"
+        | "integrity_failure" | "cancelled" => code,
+        "stale_fence" => "conflict",
+        _ => "integrity_failure",
+    }
+}
+#[cfg(test)]
+mod tests;
