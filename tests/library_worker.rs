@@ -3,6 +3,7 @@ mod common;
 use axum::{body::Body, http::Request};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -389,4 +390,237 @@ async fn one_worker_serves_concurrent_jobs_one_at_a_time() {
         "calls overlapped: x {x0}..{x1}, y {y0}..{y1}"
     );
     stop(workers);
+}
+
+// ---- resident model assets, linked inputs ----
+
+fn reference(bytes: &[u8], media_type: &str) -> Value {
+    json!({
+        "schema_id": "whisperbook.blob",
+        "schema_version": 1,
+        "sha256": hex::encode(sha2::Sha256::digest(bytes)),
+        "media_type": media_type,
+        "byte_length": bytes.len(),
+    })
+}
+
+/// A library config whose module holds `bytes` as a resident model asset.
+fn resident_config(dir: &Path, bytes: &[u8]) -> (Value, Value) {
+    let mut config = library_config(dir);
+    let asset = reference(bytes, "application/octet-stream");
+    let objects = dir.join("store").join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    std::fs::write(objects.join(asset["sha256"].as_str().unwrap()), bytes).unwrap();
+    config["modules"][0]["resident_assets"] = json!([asset]);
+    (config, asset)
+}
+
+async fn submit_request(host: &Host, id: &str, request: Value) -> (u16, Value) {
+    let body = json!({"execution_id":id,"book_id":"book-a","request":request});
+    call(host, "POST", "/v1/executions", body).await
+}
+
+fn request(payload: Value, inputs: &[&Value], assets: &[&Value]) -> Value {
+    let mut profile = profile();
+    profile["model_assets"] = json!(assets);
+    json!({"operation_id":"fake.run","operation_version":1,"payload":payload,"input_artifacts":inputs,"required_features":[],"execution_profile":profile})
+}
+
+fn error_code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or("")
+}
+
+/// The inode the fake saw for `inode_path` inside the attempt store.
+fn seen_inode(snapshot: &Value) -> u64 {
+    snapshot["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "progress" && e["message"] == "inode")
+        .unwrap_or_else(|| panic!("no inode event in {snapshot}"))["done"]
+        .as_u64()
+        .unwrap()
+}
+
+fn inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).unwrap().ino()
+}
+
+async fn upload(host: &Host, bytes: &[u8]) -> Value {
+    let asset = reference(bytes, "application/octet-stream");
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/v1/artifacts/{}?book_id=book-a",
+            asset["sha256"].as_str().unwrap()
+        ))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("x-artifact-schema-id", "whisperbook.blob")
+        .header("x-artifact-schema-version", "1")
+        .header("x-artifact-media-type", "application/octet-stream")
+        .header("x-artifact-byte-length", bytes.len().to_string())
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+    let response = host.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    asset
+}
+
+#[tokio::test]
+async fn resident_model_asset_needs_no_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, asset) = resident_config(dir.path(), b"pretend this is a model");
+    let host = open(config).unwrap();
+    let workers = host.start_workers();
+    let path = format!("objects/{}", asset["sha256"].as_str().unwrap());
+    let payload = json!({"mode":"inode","inode_path":path});
+    let (status, body) = submit_request(&host, "r1", request(payload, &[&asset], &[&asset])).await;
+    assert_eq!(status, 200, "{body}");
+    let done = settled(&host, "r1", Duration::from_secs(20)).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    // Linked from the module's store, never copied or imported into the host.
+    let owner = dir.path().join("store").join(&path);
+    assert_eq!(seen_inode(&done), inode(&owner));
+    assert!(!dir.path().join("data").join(&path).exists());
+    let (status, _) = call(
+        &host,
+        "GET",
+        &format!(
+            "/v1/artifacts/{}?book_id=book-a",
+            asset["sha256"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert!(
+        [403, 404].contains(&status),
+        "a resident asset was granted to the client: {status}"
+    );
+    stop(workers);
+}
+
+#[tokio::test]
+async fn non_resident_model_asset_still_needs_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, asset) = resident_config(dir.path(), b"pretend this is a model");
+    let host = open(config).unwrap();
+    // Not resident at all.
+    let other = reference(b"some other model", "application/octet-stream");
+    let (status, body) =
+        submit_request(&host, "n1", request(json!({}), &[&other], &[&other])).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(error_code(&body), "forbidden");
+    // Same digest, other media type: not the full resident tuple.
+    let mut kin = asset.clone();
+    kin["media_type"] = json!("application/x-model");
+    let (status, body) = submit_request(&host, "n2", request(json!({}), &[&kin], &[&kin])).await;
+    assert_eq!(status, 403, "{body}");
+    // Resident, but listed as an ordinary input only: today's grant rules.
+    let (status, body) = submit_request(&host, "n3", request(json!({}), &[&asset], &[])).await;
+    assert_eq!(status, 403, "{body}");
+    // Resident in the profile but not listed as an input: undeclared.
+    let (status, body) = submit_request(&host, "n4", request(json!({}), &[], &[&asset])).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(error_code(&body), "undeclared_artifact");
+}
+
+#[tokio::test]
+async fn inputs_are_hard_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = open(library_config(dir.path())).unwrap();
+    let workers = host.start_workers();
+    let input = upload(&host, b"an ordinary input").await;
+    let name = input["sha256"].as_str().unwrap();
+    let path = format!("objects/{name}");
+    let payload = json!({"mode":"inode","inode_path":path});
+    let (status, body) = submit_request(&host, "h1", request(payload, &[&input], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let done = settled(&host, "h1", Duration::from_secs(20)).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(
+        seen_inode(&done),
+        inode(&dir.path().join("data").join(&path))
+    );
+    stop(workers);
+}
+
+#[tokio::test]
+async fn host_only_profiles_are_linked_into_the_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = library_config(dir.path());
+    config["modules"][0]["resident_assets"] = json!([]);
+    let profiles = dir.path().join("store").join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join("voice-v1.json"), b"{\"runtime\":\"/models\"}").unwrap();
+    let host = open(config).unwrap();
+    let workers = host.start_workers();
+    let payload = json!({"mode":"inode","inode_path":"profiles/voice-v1.json"});
+    let (status, body) = submit_request(&host, "p1", request(payload, &[], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let done = settled(&host, "p1", Duration::from_secs(20)).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(seen_inode(&done), inode(&profiles.join("voice-v1.json")));
+    stop(workers);
+}
+
+#[tokio::test]
+async fn capabilities_list_resident_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, asset) = resident_config(dir.path(), b"pretend this is a model");
+    let describe = dir.path().join("describe.sh");
+    std::fs::write(
+        &describe,
+        "#!/bin/sh\necho '{\"adapter_id\":\"fake\",\"adapter_version\":\"0.1.0\",\"wire_version\":\"1.0\",\"operations\":[{\"operation_id\":\"fake.run\",\"operation_versions\":[1]}]}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&describe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    config["modules"][0]["binary"] = json!(describe);
+    let host = open(config).unwrap();
+    host.load_capabilities().await.unwrap();
+    let (status, body) = call(&host, "GET", "/v1/capabilities", Value::Null).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["modules"][0]["kind"], "library");
+    assert_eq!(body["modules"][0]["resident_model_assets"], json!([asset]));
+    let features = body["features"].as_array().unwrap();
+    for f in ["library_workers", "resident_model_assets"] {
+        assert!(features.contains(&json!(f)), "{f} missing: {body}");
+    }
+}
+
+#[test]
+fn startup_refuses_missing_resident_asset() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = b"pretend this is a model";
+    let (config, asset) = resident_config(dir.path(), bytes);
+    let object = dir
+        .path()
+        .join("store/objects")
+        .join(asset["sha256"].as_str().unwrap());
+    let refused = |config: Value, case: &str| {
+        assert!(open(config).is_err(), "{case} was accepted");
+        assert!(!dir.path().join("data").exists());
+    };
+    // Wrong length in the declaration.
+    let mut long = config.clone();
+    long["modules"][0]["resident_assets"][0]["byte_length"] = json!(bytes.len() + 1);
+    refused(long, "wrong length");
+    // Bytes that do not match the digest, same length.
+    std::fs::write(&object, b"pretend this is a modeL").unwrap();
+    refused(config.clone(), "wrong digest");
+    // Missing file.
+    std::fs::remove_file(&object).unwrap();
+    refused(config.clone(), "missing object");
+    // A command module has no store to hold assets.
+    let mut command = config.clone();
+    command["modules"][0]["kind"] = json!("command");
+    command["modules"][0]["library"] = Value::Null;
+    command["modules"][0]["symbol_prefix"] = Value::Null;
+    refused(command, "resident assets on a command");
+    // And the good case opens.
+    std::fs::write(&object, bytes).unwrap();
+    open(config).expect("a present resident asset was refused");
 }

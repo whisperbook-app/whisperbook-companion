@@ -20,6 +20,7 @@ use std::{
     fs,
     io::Write,
     net::SocketAddr,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -110,6 +111,11 @@ pub struct Module {
     /// `library`: how many worker processes may run at once, 1 to 8.
     #[serde(default = "default_max_workers")]
     pub max_workers: usize,
+    /// `library`: model files the module keeps in `<store>/objects/<sha256>`.
+    /// Jobs may name them in `model_assets` without a client grant; each is
+    /// hard-linked into the attempt and never copied, imported or granted.
+    #[serde(default)]
+    pub resident_assets: Vec<ArtifactRef>,
 }
 /// How the host runs a module's jobs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -120,6 +126,14 @@ pub enum ModuleKind {
     Command,
     /// Jobs share warm `worker` processes that keep `library` loaded.
     Library,
+}
+impl ModuleKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ModuleKind::Command => "command",
+            ModuleKind::Library => "library",
+        }
+    }
 }
 fn default_version() -> String {
     "0.1.0".into()
@@ -260,6 +274,66 @@ fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiErr
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+/// Length and SHA-256 of a file, streamed through a fixed-size buffer.
+fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, String)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut length = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        length += n as u64;
+    }
+    Ok((length, hex::encode(hasher.finalize())))
+}
+/// The device of `path`, or of its nearest existing ancestor.
+fn nearest_device(path: &std::path::Path) -> std::io::Result<u64> {
+    let mut path = path.to_path_buf();
+    loop {
+        match path.metadata() {
+            Ok(meta) => return Ok(meta.dev()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.pop() => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+/// Hard-links `from` at `to`; when the two are on different filesystems (or
+/// the filesystem cannot link) it copies the bytes instead.
+fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApiError> {
+    match link_strict(from, to) {
+        Err(e) if matches!(e.code, "link_crosses_devices") => {
+            atomic_file(to, &fs::read(from).map_err(internal)?)
+        }
+        other => other,
+    }
+}
+/// Hard-links `from` at `to`, replacing a stale `to`. Never copies: a link
+/// failure is `unavailable` (retryable), except a cross-device or unsupported
+/// link, which reports `link_crosses_devices` so ordinary inputs can copy.
+fn link_strict(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApiError> {
+    match fs::remove_file(to) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(internal(e)),
+        _ => {}
+    }
+    fs::hard_link(from, to).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::Unsupported
+        ) {
+            bad("link_crosses_devices", e.to_string())
+        } else {
+            bad(
+                "unavailable",
+                format!("Could not link {}: {e}", from.display()),
+            )
+        }
+    })
+}
 fn dbjson(s: String) -> Value {
     serde_json::from_str(&s).unwrap_or(Value::Null)
 }
@@ -320,6 +394,45 @@ impl Host {
                     {
                         return Err("library modules need an absolute existing library file, a symbol_prefix matching ^wb_[a-z]+$ and an existing store directory".into());
                     }
+                }
+            }
+        }
+        let data_device = nearest_device(&config.data_dir)?;
+        for m in &config.modules {
+            if m.kind == ModuleKind::Command && !m.resident_assets.is_empty() {
+                return Err("resident_assets need a module of kind \"library\"".into());
+            }
+            if m.kind != ModuleKind::Library {
+                continue;
+            }
+            let store = m.store.as_ref().unwrap();
+            if store.metadata()?.dev() != data_device {
+                return Err(format!(
+                    "{}: the store must be on the same filesystem as data_dir, so model assets can be linked",
+                    m.adapter_id
+                )
+                .into());
+            }
+            let mut seen = HashSet::new();
+            for asset in &m.resident_assets {
+                asset.validate()?;
+                if !seen.insert(asset.sha256.clone()) {
+                    return Err(format!("{}: duplicate resident asset", m.adapter_id).into());
+                }
+                let path = store.join("objects").join(&asset.sha256);
+                let verified = fs::symlink_metadata(&path)
+                    .ok()
+                    .filter(|meta| meta.file_type().is_file() && meta.len() == asset.byte_length)
+                    .and_then(|_| hash_file(&path).ok())
+                    .is_some_and(|(length, sha)| {
+                        length == asset.byte_length && sha == asset.sha256
+                    });
+                if !verified {
+                    return Err(format!(
+                        "{}: resident asset {} is missing or does not match its length and digest",
+                        m.adapter_id, asset.sha256
+                    )
+                    .into());
                 }
             }
         }
@@ -588,7 +701,7 @@ impl Host {
                     ));
                 }
             }
-            values.push(json!({"adapter_id":m.adapter_id,"adapter_version":m.adapter_version,"allowed_operations":m.operations,"description":description}));
+            values.push(json!({"adapter_id":m.adapter_id,"adapter_version":m.adapter_version,"allowed_operations":m.operations,"kind":m.kind.as_str(),"resident_model_assets":m.resident_assets,"description":description}));
         }
         *self.inner.capabilities.lock().unwrap() = values;
         Ok(())
@@ -643,14 +756,35 @@ impl Host {
         }
         Ok(())
     }
+    /// Whether `r` is one of the resident model assets of module `adapter_id`.
+    fn resident(&self, adapter_id: &str, r: &ArtifactRef) -> bool {
+        self.inner
+            .config
+            .modules
+            .iter()
+            .any(|m| m.adapter_id == adapter_id && m.resident_assets.contains(r))
+    }
+    /// The refs of `request.execution_profile.model_assets` that are resident
+    /// in the request's module: the only refs that need no client grant.
+    fn resident_model_assets(&self, request: &Value) -> Result<HashSet<ArtifactRef>, ApiError> {
+        let adapter = request["execution_profile"]["adapter_id"]
+            .as_str()
+            .unwrap_or("");
+        let mut assets = vec![];
+        collect_refs(&request["execution_profile"]["model_assets"], &mut assets)?;
+        Ok(assets
+            .into_iter()
+            .filter(|r| self.resident(adapter, r))
+            .collect())
+    }
     fn object_path(&self, hash: &str) -> PathBuf {
         self.inner.config.data_dir.join("objects").join(hash)
     }
     fn validate_stored(&self, reference: &ArtifactRef) -> Result<(), ApiError> {
         reference.validate()?;
-        let bytes = fs::read(self.object_path(&reference.sha256))
+        let (length, sha256) = hash_file(&self.object_path(&reference.sha256))
             .map_err(|_| bad("artifact_unavailable", "Referenced bytes are unavailable"))?;
-        if bytes.len() as u64 != reference.byte_length || digest(&bytes) != reference.sha256 {
+        if length != reference.byte_length || sha256 != reference.sha256 {
             return Err(bad(
                 "artifact_integrity",
                 "Referenced size or digest mismatch",
@@ -859,7 +993,7 @@ async fn capabilities(
 ) -> Result<Json<Value>, ApiError> {
     host.authenticate(&headers)?;
     Ok(Json(
-        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes},"features":["durable_ledger","explicit_worker_lost_retry","cursor_snapshots","cas_cancel","scoped_artifacts","http_ranges","fenced_attempts"]}),
+        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes},"features":["durable_ledger","explicit_worker_lost_retry","cursor_snapshots","cas_cancel","scoped_artifacts","http_ranges","fenced_attempts","library_workers","resident_model_assets"]}),
     ))
 }
 #[derive(Deserialize)]
@@ -1204,7 +1338,11 @@ impl Host {
             );
         }
         let granted: HashSet<_> = refs.iter().cloned().collect();
+        let resident = self.resident_model_assets(&request.request)?;
         for reference in &refs {
+            if resident.contains(reference) {
+                continue;
+            }
             self.validate_grant(&tx, &client.client_id, &request.book_id, reference)?;
             if reference.media_type == "application/json" || reference.media_type.ends_with("+json")
             {
@@ -1607,12 +1745,37 @@ impl Host {
         fs::create_dir_all(store.join("objects")).map_err(internal)?;
         let refs: Vec<ArtifactRef> =
             serde_json::from_value(claim.request["input_artifacts"].clone()).map_err(internal)?;
+        let resident = self.resident_model_assets(&claim.request)?;
         for reference in &refs {
-            self.validate_stored(reference)?;
-            atomic_file(
-                &store.join("objects").join(&reference.sha256),
-                &fs::read(self.object_path(&reference.sha256)).map_err(internal)?,
-            )?;
+            let to = store.join("objects").join(&reference.sha256);
+            if resident.contains(reference) {
+                // Verified at startup; never copied, so a failed link is retryable.
+                let owner = module.store.as_ref().ok_or_else(|| internal("no store"))?;
+                let from = owner.join("objects").join(&reference.sha256);
+                link_strict(&from, &to).map_err(|e| match e.code {
+                    "link_crosses_devices" => bad("unavailable", e.message),
+                    _ => e,
+                })?;
+            } else {
+                self.validate_stored(reference)?;
+                link_or_copy(&self.object_path(&reference.sha256), &to)?;
+            }
+        }
+        if let (ModuleKind::Library, Some(owner)) = (module.kind, &module.store) {
+            let profiles = owner.join("profiles");
+            if profiles.is_dir() {
+                fs::create_dir_all(store.join("profiles")).map_err(internal)?;
+                for entry in fs::read_dir(&profiles).map_err(internal)? {
+                    let entry = entry.map_err(internal)?;
+                    if entry.file_type().map_err(internal)?.is_file() {
+                        let to = store.join("profiles").join(entry.file_name());
+                        link_strict(&entry.path(), &to).map_err(|e| match e.code {
+                            "link_crosses_devices" => bad("unavailable", e.message),
+                            _ => e,
+                        })?;
+                    }
+                }
+            }
         }
         let invocation =
             json!({"execution_id":claim.id,"attempt_id":attempt_id,"request":claim.request});
@@ -1849,11 +2012,13 @@ impl Host {
         }
         let mut references = vec![];
         collect_refs(&event, &mut references)?;
+        let resident = self.resident_model_assets(&claim.request)?;
         let mut context = ImportContext {
             db: &tx,
             claim,
             store,
             granted: &granted,
+            resident: &resident,
             seen: HashSet::new(),
         };
         for reference in references {
@@ -1895,6 +2060,10 @@ impl Host {
             ));
         }
         if !context.seen.insert(reference.clone()) {
+            return Ok(());
+        }
+        if context.resident.contains(reference) {
+            // Server-held: lives in the module's store, never in the host store.
             return Ok(());
         }
         if context.granted.contains(reference) {
@@ -1981,6 +2150,7 @@ struct ImportContext<'a> {
     claim: &'a Claim,
     store: &'a std::path::Path,
     granted: &'a HashSet<ArtifactRef>,
+    resident: &'a HashSet<ArtifactRef>,
     seen: HashSet<ArtifactRef>,
 }
 fn closed_object<'a>(

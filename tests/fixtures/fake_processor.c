@@ -6,10 +6,13 @@
 // 30 s before answering; "chatty" prints to stdout before answering; "nap"
 // sleeps the payload's "ms" milliseconds and adds a second progress event,
 // message "window", whose done/total are the call's monotonic start/end in ms.
+// "inode" adds a progress event, message "inode", whose done/total are the
+// inode (0 when absent) of <store>/<payload "inode_path">.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int calls = 0;
@@ -128,6 +131,18 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
             "\"type\":\"progress\",\"done\":%lld,\"total\":%lld,"
             "\"message\":\"window\"}\n",
             exec_id, attempt, sequence++, started, ended);
+    }
+    if (strstr(invocation_json, "\"mode\":\"inode\"")) {
+        char rel[256], path[4600];
+        field(invocation_json, "inode_path", rel, sizeof rel);
+        snprintf(path, sizeof path, "%s/%s", store_path, rel);
+        struct stat st;
+        long long ino = stat(path, &st) == 0 ? (long long)st.st_ino : 0;
+        n += (size_t)snprintf(out + n, cap - n,
+            "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":%d,"
+            "\"type\":\"progress\",\"done\":%lld,\"total\":%lld,"
+            "\"message\":\"inode\"}\n",
+            exec_id, attempt, sequence++, ino, ino);
     }
     snprintf(out + n, cap - n,
         "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":%d,"
