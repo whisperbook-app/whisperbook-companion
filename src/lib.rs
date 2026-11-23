@@ -293,11 +293,19 @@ fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, String)> {
 }
 /// The device of `path`, or of its nearest existing ancestor.
 fn nearest_device(path: &std::path::Path) -> std::io::Result<u64> {
-    let mut path = path.to_path_buf();
+    let mut path = if path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        path.to_path_buf()
+    };
     loop {
         match path.metadata() {
             Ok(meta) => return Ok(meta.dev()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.pop() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.pop() => {
+                if path.as_os_str().is_empty() {
+                    path = PathBuf::from(".");
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -397,7 +405,11 @@ impl Host {
                 }
             }
         }
-        let data_device = nearest_device(&config.data_dir)?;
+        let data_device = if config.modules.iter().any(|m| m.kind == ModuleKind::Library) {
+            Some(nearest_device(&config.data_dir)?)
+        } else {
+            None
+        };
         for m in &config.modules {
             if m.kind == ModuleKind::Command && !m.resident_assets.is_empty() {
                 return Err("resident_assets need a module of kind \"library\"".into());
@@ -406,7 +418,7 @@ impl Host {
                 continue;
             }
             let store = m.store.as_ref().unwrap();
-            if store.metadata()?.dev() != data_device {
+            if Some(store.metadata()?.dev()) != data_device {
                 return Err(format!(
                     "{}: the store must be on the same filesystem as data_dir, so model assets can be linked",
                     m.adapter_id
@@ -420,8 +432,26 @@ impl Host {
                     return Err(format!("{}: duplicate resident asset", m.adapter_id).into());
                 }
                 let path = store.join("objects").join(&asset.sha256);
-                let verified = fs::symlink_metadata(&path)
-                    .ok()
+                let meta = fs::symlink_metadata(&path).ok();
+                if let Some(meta) = &meta {
+                    if meta.file_type().is_file() && meta.mode() & 0o222 != 0 {
+                        return Err(format!(
+                            "{}: resident asset {} is writable; a processor could change it in place. Run: chmod a-w {}",
+                            m.adapter_id,
+                            asset.sha256,
+                            path.display()
+                        )
+                        .into());
+                    }
+                    if meta.dev() != data_device.unwrap_or(meta.dev()) {
+                        return Err(format!(
+                            "{}: resident asset {} is not on the filesystem of data_dir",
+                            m.adapter_id, asset.sha256
+                        )
+                        .into());
+                    }
+                }
+                let verified = meta
                     .filter(|meta| meta.file_type().is_file() && meta.len() == asset.byte_length)
                     .and_then(|_| hash_file(&path).ok())
                     .is_some_and(|(length, sha)| {
@@ -477,6 +507,28 @@ impl Host {
         lock.try_lock_exclusive()
             .map_err(|_| "another host owns this data directory")?;
         let lock = HostLock(lock);
+        // Prove that model assets can be linked into the data directory: one
+        // real hard link from each library module's store, removed at once.
+        for m in config
+            .modules
+            .iter()
+            .filter(|m| m.kind == ModuleKind::Library)
+        {
+            let (Some(store), Some(asset)) = (&m.store, m.resident_assets.first()) else {
+                continue;
+            };
+            let probe = config.data_dir.join("host.linkcheck");
+            let _ = fs::remove_file(&probe);
+            let linked = fs::hard_link(store.join("objects").join(&asset.sha256), &probe);
+            let _ = fs::remove_file(&probe);
+            if let Err(e) = linked {
+                return Err(format!(
+                    "{}: cannot hard-link from the store into data_dir ({e}); the store must be on the same filesystem",
+                    m.adapter_id
+                )
+                .into());
+            }
+        }
         fs::create_dir_all(config.data_dir.join("objects"))?;
         fs::create_dir_all(config.data_dir.join("attempts"))?;
         let db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
@@ -777,6 +829,19 @@ impl Host {
             .filter(|r| self.resident(adapter, r))
             .collect())
     }
+    /// Every resident asset of the module that runs `request`.
+    fn module_resident_assets(&self, request: &Value) -> Vec<ArtifactRef> {
+        let adapter = request["execution_profile"]["adapter_id"]
+            .as_str()
+            .unwrap_or("");
+        self.inner
+            .config
+            .modules
+            .iter()
+            .find(|m| m.adapter_id == adapter)
+            .map(|m| m.resident_assets.clone())
+            .unwrap_or_default()
+    }
     fn object_path(&self, hash: &str) -> PathBuf {
         self.inner.config.data_dir.join("objects").join(hash)
     }
@@ -828,6 +893,13 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     v == 0
 }
 fn atomic_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), ApiError> {
+    atomic_file_mode(path, bytes, 0o600)
+}
+/// Host objects are hard-linked into attempts, so they are written read-only.
+fn atomic_object(path: &std::path::Path, bytes: &[u8]) -> Result<(), ApiError> {
+    atomic_file_mode(path, bytes, 0o400)
+}
+fn atomic_file_mode(path: &std::path::Path, bytes: &[u8], mode: u32) -> Result<(), ApiError> {
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -837,7 +909,7 @@ fn atomic_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), ApiError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(internal)?;
     }
     file.write_all(bytes).map_err(internal)?;
@@ -1051,7 +1123,7 @@ async fn put_artifact(
         }
         host.validate_stored(&reference)?;
     } else {
-        atomic_file(&host.object_path(&reference.sha256), &bytes)?;
+        atomic_object(&host.object_path(&reference.sha256), &bytes)?;
         tx.execute(
             "INSERT INTO artifacts VALUES(?,?)",
             params![
@@ -2003,12 +2075,25 @@ impl Host {
                 "Attempt no longer owns a live lease",
             ));
         }
+        let module_assets = self.module_resident_assets(&claim.request);
         let kind = event["type"].as_str().unwrap_or("");
         let input_refs: Vec<ArtifactRef> =
             serde_json::from_value(claim.request["input_artifacts"].clone()).map_err(internal)?;
         let granted: HashSet<ArtifactRef> = input_refs.iter().cloned().collect();
         if kind == "completed" {
             validate_result(&event["result"], &claim.request, &granted)?;
+            // Resident model assets are server-held; no output may publish one.
+            let outputs: Vec<ArtifactRef> =
+                serde_json::from_value(event["result"]["output_refs"].clone()).map_err(internal)?;
+            if outputs
+                .iter()
+                .any(|o| module_assets.iter().any(|a| a.sha256 == o.sha256))
+            {
+                return Err(bad(
+                    "integrity_failure",
+                    "Output references a server-held model asset",
+                ));
+            }
         }
         let mut references = vec![];
         collect_refs(&event, &mut references)?;
@@ -2019,6 +2104,7 @@ impl Host {
             store,
             granted: &granted,
             resident: &resident,
+            module_assets: &module_assets,
             seen: HashSet::new(),
         };
         for reference in references {
@@ -2061,6 +2147,17 @@ impl Host {
         }
         if !context.seen.insert(reference.clone()) {
             return Ok(());
+        }
+        let shares_resident_bytes = context
+            .module_assets
+            .iter()
+            .any(|a| a.sha256 == reference.sha256);
+        if shares_resident_bytes && !context.module_assets.contains(reference) {
+            // Resident bytes under another tuple must never reach the host store.
+            return Err(bad(
+                "integrity_failure",
+                "Reference reuses a server-held model asset's bytes under another tuple",
+            ));
         }
         if context.resident.contains(reference) {
             // Server-held: lives in the module's store, never in the host store.
@@ -2123,7 +2220,7 @@ impl Host {
             }
             self.validate_stored(reference)?;
         } else {
-            atomic_file(&self.object_path(&reference.sha256), &bytes)?;
+            atomic_object(&self.object_path(&reference.sha256), &bytes)?;
             context
                 .db
                 .execute(
@@ -2151,6 +2248,7 @@ struct ImportContext<'a> {
     store: &'a std::path::Path,
     granted: &'a HashSet<ArtifactRef>,
     resident: &'a HashSet<ArtifactRef>,
+    module_assets: &'a [ArtifactRef],
     seen: HashSet<ArtifactRef>,
 }
 fn closed_object<'a>(

@@ -8,6 +8,10 @@
 // message "window", whose done/total are the call's monotonic start/end in ms.
 // "inode" adds a progress event, message "inode", whose done/total are the
 // inode (0 when absent) of <store>/<payload "inode_path">.
+// Independent of the mode: "write_path" truncates and rewrites that file in
+// place (abort() if it cannot); "rewrite_path" replaces that file by a copy of
+// itself through a temp file and rename; "emit_sha" (with "emit_len",
+// "emit_media") lists one output ref in the completed result.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,6 +102,36 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
         }
         sleep(30);
     }
+    char rel[256], path[4600], emit[1024] = "";
+    field(invocation_json, "write_path", rel, sizeof rel);
+    if (rel[0]) {
+        snprintf(path, sizeof path, "%s/%s", store_path, rel);
+        FILE *f = fopen(path, "w");
+        if (!f) abort();
+        fputs("overwritten in place", f);
+        fclose(f);
+    }
+    field(invocation_json, "rewrite_path", rel, sizeof rel);
+    if (rel[0]) {
+        char tmp[4700], buf[65536];
+        snprintf(path, sizeof path, "%s/%s", store_path, rel);
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        FILE *in = fopen(path, "r"), *out = fopen(tmp, "w");
+        if (!in || !out) abort();
+        size_t got;
+        while ((got = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, got, out);
+        fclose(in);
+        fclose(out);
+        if (rename(tmp, path) != 0) abort();
+    }
+    char emit_sha[128], emit_media[128];
+    field(invocation_json, "emit_sha", emit_sha, sizeof emit_sha);
+    field(invocation_json, "emit_media", emit_media, sizeof emit_media);
+    if (emit_sha[0])
+        snprintf(emit, sizeof emit,
+            "{\"schema_id\":\"whisperbook.blob\",\"schema_version\":1,"
+            "\"sha256\":\"%s\",\"media_type\":\"%s\",\"byte_length\":%ld}",
+            emit_sha, emit_media, number(invocation_json, "emit_len"));
     long long started = now_ms();
     int nap = strstr(invocation_json, "\"mode\":\"nap\"") != NULL;
     if (nap) {
@@ -118,7 +152,7 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
     size_t store_cap = 2 * strlen(store_path) + 4;
     char *store = malloc(store_cap);
     escape(store_path, store, store_cap);
-    size_t cap = strlen(profile) + strlen(store) + 3 * (sizeof exec_id + sizeof attempt) + 1024;
+    size_t cap = strlen(profile) + strlen(store) + strlen(emit) + 3 * (sizeof exec_id + sizeof attempt) + 1024;
     char *out = malloc(cap);
     size_t n = (size_t)snprintf(out, cap,
         "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":0,"
@@ -133,7 +167,6 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
             exec_id, attempt, sequence++, started, ended);
     }
     if (strstr(invocation_json, "\"mode\":\"inode\"")) {
-        char rel[256], path[4600];
         field(invocation_json, "inode_path", rel, sizeof rel);
         snprintf(path, sizeof path, "%s/%s", store_path, rel);
         struct stat st;
@@ -147,11 +180,11 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
     snprintf(out + n, cap - n,
         "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":%d,"
         "\"type\":\"completed\",\"result\":{\"input_dependencies\":[],"
-        "\"output_refs\":[],\"coverage\":{\"status\":\"complete\"},"
+        "\"output_refs\":[%s],\"coverage\":{\"status\":\"complete\"},"
         "\"implementation_provenance\":{\"adapter_id\":\"%s\","
         "\"adapter_version\":\"%s\",\"execution_profile\":%s,"
         "\"diagnostic\":true},\"quality_observations\":[]}}\n",
-        exec_id, attempt, sequence, adapter, version, profile);
+        exec_id, attempt, sequence, emit, adapter, version, profile);
     free(store);
     free(profile);
     return out;

@@ -404,13 +404,20 @@ fn reference(bytes: &[u8], media_type: &str) -> Value {
     })
 }
 
+fn read_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+}
+
 /// A library config whose module holds `bytes` as a resident model asset.
 fn resident_config(dir: &Path, bytes: &[u8]) -> (Value, Value) {
     let mut config = library_config(dir);
     let asset = reference(bytes, "application/octet-stream");
     let objects = dir.join("store").join("objects");
     std::fs::create_dir_all(&objects).unwrap();
-    std::fs::write(objects.join(asset["sha256"].as_str().unwrap()), bytes).unwrap();
+    let file = objects.join(asset["sha256"].as_str().unwrap());
+    std::fs::write(&file, bytes).unwrap();
+    read_only(&file);
     config["modules"][0]["resident_assets"] = json!([asset]);
     (config, asset)
 }
@@ -609,7 +616,9 @@ fn startup_refuses_missing_resident_asset() {
     long["modules"][0]["resident_assets"][0]["byte_length"] = json!(bytes.len() + 1);
     refused(long, "wrong length");
     // Bytes that do not match the digest, same length.
+    std::fs::remove_file(&object).unwrap();
     std::fs::write(&object, b"pretend this is a modeL").unwrap();
+    read_only(&object);
     refused(config.clone(), "wrong digest");
     // Missing file.
     std::fs::remove_file(&object).unwrap();
@@ -620,7 +629,80 @@ fn startup_refuses_missing_resident_asset() {
     command["modules"][0]["library"] = Value::Null;
     command["modules"][0]["symbol_prefix"] = Value::Null;
     refused(command, "resident assets on a command");
-    // And the good case opens.
+    // Writable by its owner: a processor could change it in place.
     std::fs::write(&object, bytes).unwrap();
+    refused(config.clone(), "writable resident asset");
+    // And the good case opens.
+    read_only(&object);
     open(config).expect("a present resident asset was refused");
+}
+
+#[tokio::test]
+async fn output_cannot_publish_a_resident_model_asset() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, asset) = resident_config(dir.path(), b"pretend this is a model");
+    let host = open(config).unwrap();
+    let workers = host.start_workers();
+    let sha = asset["sha256"].as_str().unwrap();
+    // Same bytes under another tuple, and the exact resident ref, as outputs.
+    for (id, media) in [
+        ("o1", "application/x-other"),
+        ("o2", "application/octet-stream"),
+    ] {
+        let payload = json!({"emit_sha":sha,"emit_len":asset["byte_length"],"emit_media":media});
+        let (status, body) =
+            submit_request(&host, id, request(payload, &[&asset], &[&asset])).await;
+        assert_eq!(status, 200, "{body}");
+        let done = settled(&host, id, Duration::from_secs(20)).await;
+        assert_eq!(done["state"], "failed", "{done}");
+        assert_eq!(done["error"]["code"], "integrity_failure", "{done}");
+        assert!(!dir.path().join("data/objects").join(sha).exists());
+    }
+    stop(workers);
+}
+
+#[tokio::test]
+async fn in_place_write_into_a_linked_input_cannot_change_the_host_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = open(library_config(dir.path())).unwrap();
+    let workers = host.start_workers();
+    let input = upload(&host, b"an ordinary input").await;
+    let path = format!("objects/{}", input["sha256"].as_str().unwrap());
+    let payload = json!({"write_path": path});
+    let (status, body) = submit_request(&host, "w1", request(payload, &[&input], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let done = settled(&host, "w1", Duration::from_secs(30)).await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(
+        std::fs::read(dir.path().join("data").join(&path)).unwrap(),
+        b"an ordinary input"
+    );
+    // An identity transform through temp file and rename still works.
+    let payload = json!({"rewrite_path": path, "emit_sha": input["sha256"],
+        "emit_len": input["byte_length"], "emit_media": input["media_type"]});
+    let (status, body) = submit_request(&host, "w2", request(payload, &[&input], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let done = settled(&host, "w2", Duration::from_secs(30)).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(
+        std::fs::read(dir.path().join("data").join(&path)).unwrap(),
+        b"an ordinary input"
+    );
+    stop(workers);
+}
+
+#[test]
+fn command_only_config_opens_with_a_new_relative_data_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(dir.path()).unwrap();
+    let config = json!({
+        "data_dir": "data",
+        "clients": [{"client_id":"alice","token":TOKEN,"book_ids":["book-a"]}],
+        "modules": [{"adapter_id":"fake","binary":"/bin/sh","operations":["fake.run"]}],
+    });
+    let opened = open(config);
+    std::env::set_current_dir(cwd).unwrap();
+    opened.expect("a command-only config with a relative data_dir was refused");
+    assert!(dir.path().join("data").is_dir());
 }
