@@ -1,3 +1,4 @@
+mod pool;
 mod strict_json;
 pub mod worker;
 use axum::{
@@ -9,12 +10,13 @@ use axum::{
     routing::{get, post},
 };
 use fs2::FileExt;
+use pool::WorkerPool;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     net::SocketAddr,
@@ -55,6 +57,9 @@ pub struct Config {
     pub max_artifact_bytes: usize,
     #[serde(default = "default_events")]
     pub retained_events: usize,
+    /// The executable run as `worker` for `library` modules; defaults to this one.
+    #[serde(default)]
+    pub worker_binary: Option<PathBuf>,
 }
 fn default_bind() -> SocketAddr {
     "127.0.0.1:9443".parse().unwrap()
@@ -91,9 +96,36 @@ pub struct Module {
     #[serde(default)]
     pub args: Vec<String>,
     pub operations: Vec<String>,
+    #[serde(default)]
+    pub kind: ModuleKind,
+    /// `library` only: the processor's C library, loaded by worker processes.
+    #[serde(default)]
+    pub library: Option<PathBuf>,
+    /// `library` only: the C symbol prefix, `^wb_[a-z]+$`.
+    #[serde(default)]
+    pub symbol_prefix: Option<String>,
+    /// `library`: the module's host store directory.
+    #[serde(default)]
+    pub store: Option<PathBuf>,
+    /// `library`: how many worker processes may run at once, 1 to 8.
+    #[serde(default = "default_max_workers")]
+    pub max_workers: usize,
+}
+/// How the host runs a module's jobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModuleKind {
+    /// One `binary execute --store ATTEMPT` process per job.
+    #[default]
+    Command,
+    /// Jobs share warm `worker` processes that keep `library` loaded.
+    Library,
 }
 fn default_version() -> String {
     "0.1.0".into()
+}
+fn default_max_workers() -> usize {
+    1
 }
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +172,8 @@ struct Inner {
     config: Config,
     db: Mutex<Connection>,
     capabilities: Mutex<Vec<Value>>,
+    /// One worker pool per `library` module, by adapter ID.
+    pools: HashMap<String, WorkerPool>,
     // Declared last so SQLite is closed before the directory lock is released.
     _lock: HostLock,
 }
@@ -264,6 +298,54 @@ impl Host {
                         .into(),
                 );
             }
+            if !(1..=8).contains(&m.max_workers) {
+                return Err("module max_workers must be between 1 and 8".into());
+            }
+            match m.kind {
+                ModuleKind::Command if m.library.is_some() || m.symbol_prefix.is_some() => {
+                    return Err(
+                        "library and symbol_prefix need a module of kind \"library\"".into(),
+                    );
+                }
+                ModuleKind::Command => {}
+                ModuleKind::Library => {
+                    if !m
+                        .library
+                        .as_ref()
+                        .is_some_and(|l| l.is_absolute() && l.is_file())
+                        || !m.symbol_prefix.as_deref().is_some_and(worker::valid_prefix)
+                        || !m.store.as_ref().is_some_and(|s| s.is_dir())
+                    {
+                        return Err("library modules need an absolute existing library file, a symbol_prefix matching ^wb_[a-z]+$ and an existing store directory".into());
+                    }
+                }
+            }
+        }
+        let mut pools = HashMap::new();
+        if config.modules.iter().any(|m| m.kind == ModuleKind::Library) {
+            let binary = match &config.worker_binary {
+                Some(binary) => binary.clone(),
+                None => std::env::current_exe()?,
+            };
+            if !binary.is_absolute() || !binary.is_file() {
+                return Err("worker_binary must be an existing absolute path".into());
+            }
+            for m in &config.modules {
+                if let (ModuleKind::Library, Some(library), Some(prefix)) =
+                    (m.kind, &m.library, &m.symbol_prefix)
+                {
+                    pools.insert(
+                        m.adapter_id.clone(),
+                        WorkerPool::new(
+                            &m.adapter_id,
+                            binary.clone(),
+                            library.clone(),
+                            prefix.clone(),
+                            m.max_workers,
+                        ),
+                    );
+                }
+            }
         }
         fs::create_dir_all(&config.data_dir)?;
         #[cfg(unix)]
@@ -315,6 +397,7 @@ impl Host {
                 config,
                 db: Mutex::new(db),
                 capabilities: Mutex::new(vec![]),
+                pools,
                 _lock: lock,
             }),
         };
@@ -1465,6 +1548,25 @@ struct Claim {
     attempt: u32,
     fence: u64,
 }
+/// One attempt's processor output as it is accepted, line by line.
+struct AttemptEvents<'a> {
+    claim: &'a Claim,
+    store: &'a std::path::Path,
+    attempt_id: String,
+    expected: u64,
+    terminal: Option<Value>,
+}
+/// How a processor run ended.
+enum Ran {
+    /// Its output ended; the held terminal event is still to be published.
+    Ended,
+    /// The lease was lost; the processor was killed and the attempt failed.
+    LeaseLost,
+}
+const MAX_EVENT_LINE: usize = 1024 * 1024;
+fn oversized_event() -> ApiError {
+    bad("resource_exhausted", "Processor event exceeds 1 MiB")
+}
 impl Host {
     async fn execute(&self, claim: Claim) -> Result<(), ApiError> {
         let (_, _, adapter) = validate_request(&claim.request)?;
@@ -1494,11 +1596,35 @@ impl Host {
         }
         let invocation =
             json!({"execution_id":claim.id,"attempt_id":attempt_id,"request":claim.request});
+        let mut events = AttemptEvents {
+            claim: &claim,
+            store: &store,
+            attempt_id,
+            expected: 0,
+            terminal: None,
+        };
+        let ran = match module.kind {
+            ModuleKind::Command => self.run_command(&module, &invocation, &mut events).await?,
+            ModuleKind::Library => self.run_library(&module, &invocation, &mut events).await?,
+        };
+        match ran {
+            Ran::LeaseLost => Ok(()),
+            Ran::Ended => self.finish_events(events),
+        }
+    }
+    /// Runs one `binary execute --store ATTEMPT` child and feeds its stdout lines.
+    async fn run_command(
+        &self,
+        module: &Module,
+        invocation: &Value,
+        events: &mut AttemptEvents<'_>,
+    ) -> Result<Ran, ApiError> {
+        let (claim, store) = (events.claim, events.store);
         let mut child = Command::new(&module.binary)
             .args(&module.args)
             .arg("execute")
             .arg("--store")
-            .arg(&store)
+            .arg(store)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1506,7 +1632,7 @@ impl Host {
             .spawn()
             .map_err(internal)?;
         let mut stdin = child.stdin.take().unwrap();
-        let input = canonical(&invocation)?;
+        let input = canonical(invocation)?;
         tokio::spawn(async move {
             let _ = stdin.write_all(&input).await;
             let _ = stdin.shutdown().await;
@@ -1530,8 +1656,6 @@ impl Host {
         });
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = Vec::new();
-        let mut expected = 0u64;
-        let mut terminal: Option<Value> = None;
         let mut renew = tokio::time::interval(Duration::from_millis(250));
         let deadline = tokio::time::sleep(Duration::from_secs(300));
         tokio::pin!(deadline);
@@ -1543,11 +1667,8 @@ impl Host {
                         Ok(0) => return Ok(line.len()),
                         Ok(_) => {
                             line.push(byte[0]);
-                            if line.len() > 1024 * 1024 {
-                                return Err(bad(
-                                    "resource_exhausted",
-                                    "Processor event exceeds 1 MiB",
-                                ));
+                            if line.len() > MAX_EVENT_LINE {
+                                return Err(oversized_event());
                             }
                             if byte[0] == b'\n' {
                                 return Ok(line.len());
@@ -1561,18 +1682,14 @@ impl Host {
                 biased;
                 _=&mut deadline=>{let _=child.kill().await;return Err(bad("resource_exhausted","Processor exceeded 300-second wall limit"));},
                 _=renew.tick()=>{
-                    if !self.renew(&claim.id,claim.fence)? {let _=child.kill().await;self.fail_attempt(&claim.id,claim.fence,"unavailable","Attempt lease expired; worker lost",true)?;return Ok(());}
+                    if !self.renew(&claim.id,claim.fence)? {let _=child.kill().await;self.fail_attempt(&claim.id,claim.fence,"unavailable","Attempt lease expired; worker lost",true)?;return Ok(Ran::LeaseLost);}
                     continue;
                 },
                 read=next=>{
                     if read?==0 {break;}
-                    let event:Value=strict_json::parse(&line).map_err(|_|bad("integrity_failure","Processor stdout must contain only JSON Lines events"))?;
+                    let accepted=self.accept_event_line(events,&line);
                     line.clear();
-                    validate_event(&event,&claim.id,&attempt_id,expected)?;expected+=1;
-                    let kind=event["type"].as_str().unwrap();
-                    if terminal.is_some(){let _=child.kill().await;return Err(bad("integrity_failure","Events after terminal processor event"));}
-                    if ["completed","failed","cancelled"].contains(&kind){terminal=Some(event);}
-                    else {self.publish(&claim,&store,event)?;}
+                    if let Err(e)=accepted {let _=child.kill().await;return Err(e);}
                 }
             }
         }
@@ -1580,21 +1697,106 @@ impl Host {
             .await
             .map_err(|_| bad("unavailable", "Processor did not exit after closing stdout"))?
             .map_err(internal)?;
-        let event = terminal.ok_or_else(|| {
-            bad(
-                "integrity_failure",
-                "Processor exited without a terminal event",
-            )
-        })?;
-        if !status.success() && event["type"] == "completed" {
+        if !status.success()
+            && events
+                .terminal
+                .as_ref()
+                .is_some_and(|e| e["type"] == "completed")
+        {
             return Err(bad(
                 "unavailable",
                 "Processor claimed completion but exited unsuccessfully",
             ));
         }
-        self.publish(&claim, &store, event)?;
+        Ok(Ran::Ended)
+    }
+    /// Runs the invocation on the module's warm worker pool and feeds the
+    /// returned NDJSON through the same line rules as a command's stdout.
+    async fn run_library(
+        &self,
+        module: &Module,
+        invocation: &Value,
+        events: &mut AttemptEvents<'_>,
+    ) -> Result<Ran, ApiError> {
+        let (claim, store) = (events.claim, events.store);
+        let pool = self
+            .inner
+            .pools
+            .get(&module.adapter_id)
+            .ok_or_else(|| internal("library module has no worker pool"))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        let call = pool.call(store, invocation, deadline);
+        tokio::pin!(call);
+        let mut renew = tokio::time::interval(Duration::from_millis(250));
+        let output = loop {
+            tokio::select! {
+                biased;
+                _ = renew.tick() => {
+                    if !self.renew(&claim.id, claim.fence)? {
+                        pool.kill_busy(store);
+                        self.fail_attempt(&claim.id, claim.fence, "unavailable", "Attempt lease expired; worker lost", true)?;
+                        return Ok(Ran::LeaseLost);
+                    }
+                }
+                output = &mut call => break output?,
+            }
+        };
+        // The C call returns every event at once, when it ends.
+        for line in output.as_bytes().split_inclusive(|b| *b == b'\n') {
+            self.accept_event_line(events, line)?;
+        }
+        Ok(Ran::Ended)
+    }
+    /// The processor stdout rules both module kinds share, for one line: the
+    /// 1 MiB limit, strict JSON, event identity and order, publication of
+    /// non-terminal events, and holding back the single terminal event.
+    fn accept_event_line(
+        &self,
+        events: &mut AttemptEvents<'_>,
+        line: &[u8],
+    ) -> Result<(), ApiError> {
+        if line.len() > MAX_EVENT_LINE {
+            return Err(oversized_event());
+        }
+        let event: Value = strict_json::parse(line).map_err(|_| {
+            bad(
+                "integrity_failure",
+                "Processor stdout must contain only JSON Lines events",
+            )
+        })?;
+        validate_event(
+            &event,
+            &events.claim.id,
+            &events.attempt_id,
+            events.expected,
+        )?;
+        events.expected += 1;
+        if events.terminal.is_some() {
+            return Err(bad(
+                "integrity_failure",
+                "Events after terminal processor event",
+            ));
+        }
+        let kind = event["type"].as_str().unwrap();
+        if ["completed", "failed", "cancelled"].contains(&kind) {
+            events.terminal = Some(event);
+            Ok(())
+        } else {
+            self.publish(events.claim, events.store, event)
+        }
+    }
+    /// After the processor's output ends: requires and publishes its terminal
+    /// event, then removes the attempt store.
+    fn finish_events(&self, events: AttemptEvents<'_>) -> Result<(), ApiError> {
+        let event = events.terminal.ok_or_else(|| {
+            bad(
+                "integrity_failure",
+                "Processor exited without a terminal event",
+            )
+        })?;
+        self.publish(events.claim, events.store, event)?;
         // Objects are durable in the host before deleting the isolated attempt store.
-        let _ = fs::remove_dir_all(&store);
+        let _ = fs::remove_dir_all(events.store);
         Ok(())
     }
     fn publish(

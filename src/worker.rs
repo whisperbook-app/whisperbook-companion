@@ -2,7 +2,9 @@
 //! requests over stdin/stdout, one JSON line each.
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs::File;
 use std::io::{BufRead, Write};
+use std::os::fd::FromRawFd;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
@@ -15,6 +17,31 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
     fn dlclose(handle: *mut c_void) -> c_int;
+    fn dup(fd: c_int) -> c_int;
+    fn dup2(fd: c_int, target: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+// Identical on macOS and Linux.
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
+
+/// Moves the protocol off fd 1: returns a private duplicate of stdout for
+/// protocol lines and points fd 1 at stderr, so whatever the processor
+/// prints to stdout lands in the log instead of corrupting a reply.
+fn protocol_channel() -> std::io::Result<File> {
+    std::io::stdout().lock().flush()?;
+    // SAFETY: plain descriptor calls on this process's own standard streams.
+    let fd = unsafe { dup(1) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a descriptor this function now owns exclusively.
+    let channel = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: as above; children the processor spawns must not hold the pipe.
+    if unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } < 0 || unsafe { dup2(2, 1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(channel)
 }
 
 type CallFn = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
@@ -50,7 +77,7 @@ fn symbol(lib: &Library, name: &str) -> Result<*mut c_void, String> {
     }
 }
 
-fn valid_prefix(prefix: &str) -> bool {
+pub(crate) fn valid_prefix(prefix: &str) -> bool {
     prefix
         .strip_prefix("wb_")
         .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_lowercase()))
@@ -102,15 +129,21 @@ fn serve_one(line: &str, call: CallFn, free: FreeFn) -> Result<String, String> {
     Ok(text)
 }
 
+/// Writes one protocol line in a single write.
+fn reply(channel: &mut File, value: &Value) -> std::io::Result<()> {
+    channel.write_all(format!("{value}\n").as_bytes())
+}
+
 /// Serves stdin requests until EOF. Exits the process with status 2 after
 /// writing an `error` line when the library or its symbols cannot be loaded.
+/// Protocol lines go to the original stdout; from before the library loads,
+/// fd 1 is stderr.
 pub fn run(library: &Path, prefix: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = std::io::stdout().lock();
+    let mut channel = protocol_channel()?;
     let (_lib, call, free) = match load(library, prefix) {
         Ok(loaded) => loaded,
         Err(message) => {
-            writeln!(stdout, "{}", json!({"error": message}))?;
-            stdout.flush()?;
+            reply(&mut channel, &json!({"error": message}))?;
             std::process::exit(2);
         }
     };
@@ -119,12 +152,11 @@ pub fn run(library: &Path, prefix: &str) -> Result<(), Box<dyn std::error::Error
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serve_one(&line, call, free) {
+        let answer = match serve_one(&line, call, free) {
             Ok(output) => json!({"output": output}),
             Err(message) => json!({"error": message}),
         };
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
+        reply(&mut channel, &answer)?;
     }
     Ok(())
 }
