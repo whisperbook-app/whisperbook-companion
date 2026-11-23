@@ -174,6 +174,8 @@ struct Inner {
     capabilities: Mutex<Vec<Value>>,
     /// One worker pool per `library` module, by adapter ID.
     pools: HashMap<String, WorkerPool>,
+    /// The processor wall limit, `WALL_LIMIT` unless a test overrides it.
+    wall_limit: Mutex<Duration>,
     // Declared last so SQLite is closed before the directory lock is released.
     _lock: HostLock,
 }
@@ -398,6 +400,7 @@ impl Host {
                 db: Mutex::new(db),
                 capabilities: Mutex::new(vec![]),
                 pools,
+                wall_limit: Mutex::new(WALL_LIMIT),
                 _lock: lock,
             }),
         };
@@ -427,6 +430,15 @@ impl Host {
             )?;
         }
         tx.commit().map_err(internal)
+    }
+    /// Overrides the processor wall limit (`WALL_LIMIT`) for this host's jobs.
+    /// For tests only.
+    #[doc(hidden)]
+    pub fn set_wall_limit(&self, limit: Duration) {
+        *self.inner.wall_limit.lock().unwrap() = limit;
+    }
+    fn wall_limit(&self) -> Duration {
+        *self.inner.wall_limit.lock().unwrap()
     }
     pub fn router(&self) -> Router {
         let protected = Router::new()
@@ -1564,6 +1576,14 @@ enum Ran {
     LeaseLost,
 }
 const MAX_EVENT_LINE: usize = 1024 * 1024;
+/// The wall-clock limit on one processor run, for both module kinds.
+const WALL_LIMIT: Duration = Duration::from_secs(300);
+fn wall_limit_exceeded() -> ApiError {
+    bad(
+        "resource_exhausted",
+        "Processor exceeded 300-second wall limit",
+    )
+}
 fn oversized_event() -> ApiError {
     bad("resource_exhausted", "Processor event exceeds 1 MiB")
 }
@@ -1657,7 +1677,7 @@ impl Host {
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = Vec::new();
         let mut renew = tokio::time::interval(Duration::from_millis(250));
-        let deadline = tokio::time::sleep(Duration::from_secs(300));
+        let deadline = tokio::time::sleep(self.wall_limit());
         tokio::pin!(deadline);
         loop {
             let next = async {
@@ -1680,7 +1700,7 @@ impl Host {
             };
             tokio::select! {
                 biased;
-                _=&mut deadline=>{let _=child.kill().await;return Err(bad("resource_exhausted","Processor exceeded 300-second wall limit"));},
+                _=&mut deadline=>{let _=child.kill().await;return Err(wall_limit_exceeded());},
                 _=renew.tick()=>{
                     if !self.renew(&claim.id,claim.fence)? {let _=child.kill().await;self.fail_attempt(&claim.id,claim.fence,"unavailable","Attempt lease expired; worker lost",true)?;return Ok(Ran::LeaseLost);}
                     continue;
@@ -1724,8 +1744,7 @@ impl Host {
             .pools
             .get(&module.adapter_id)
             .ok_or_else(|| internal("library module has no worker pool"))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-        let call = pool.call(store, invocation, deadline);
+        let call = pool.call(store, invocation, self.wall_limit());
         tokio::pin!(call);
         let mut renew = tokio::time::interval(Duration::from_millis(250));
         let output = loop {

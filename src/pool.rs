@@ -1,9 +1,9 @@
 //! Worker pools for `library` modules. Each pool keeps up to `max_workers`
 //! `whisperbook-companion worker` subprocesses, so a processor's models stay
 //! loaded across jobs. A worker that dies, answers `{"error":…}`, breaks the
-//! protocol, overruns the deadline or is killed for a cancelled attempt is
+//! protocol, overruns its wall limit or is killed for a cancelled attempt is
 //! dropped; the next job starts a new one.
-use crate::{ApiError, bad, internal};
+use crate::{ApiError, bad, internal, wall_limit_exceeded};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -13,12 +13,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::Semaphore,
-    time::Instant,
 };
 
 /// Upper bound on one worker reply line: the JSON-escaped NDJSON of one call.
@@ -116,14 +116,15 @@ impl WorkerPool {
     }
 
     /// Runs one invocation on a warm worker (starting one if none is idle)
-    /// and returns the processor's NDJSON verbatim. The worker is killed if
-    /// it is still busy at `deadline`. Waiting for a free worker counts
-    /// against the same deadline.
+    /// and returns the processor's NDJSON verbatim. `limit` starts once a
+    /// worker holds the request; a worker still busy after it is killed.
+    /// Waiting for a free worker has no timeout of its own: the caller
+    /// abandons the wait by dropping the future, which touches no worker.
     pub(crate) async fn call(
         &self,
         store: &Path,
         invocation: &Value,
-        deadline: Instant,
+        limit: Duration,
     ) -> Result<String, ApiError> {
         let store_text = store
             .to_str()
@@ -131,15 +132,7 @@ impl WorkerPool {
         let mut request = serde_json::to_vec(&json!({"store":store_text,"invocation":invocation}))
             .map_err(internal)?;
         request.push(b'\n');
-        let _slot = match tokio::time::timeout_at(deadline, self.slots.acquire()).await {
-            Ok(permit) => permit.map_err(internal)?,
-            Err(_) => {
-                return Err(bad(
-                    "unavailable",
-                    "No processor worker became free before the 300-second wall limit",
-                ));
-            }
-        };
+        let _slot = self.slots.acquire().await.map_err(internal)?;
         let mut worker = match self.take_idle() {
             Some(worker) => worker,
             None => self.spawn()?,
@@ -154,14 +147,11 @@ impl WorkerPool {
             process: worker.process.clone(),
             finished: false,
         };
-        let outcome = tokio::time::timeout_at(deadline, worker.exchange(&request)).await;
+        let outcome = tokio::time::timeout(limit, worker.exchange(&request)).await;
         let killed = busy.finish();
         // Every path but a clean reply drops `worker`, which kills its process.
         match outcome {
-            Err(_) => Err(bad(
-                "resource_exhausted",
-                "Processor exceeded 300-second wall limit",
-            )),
+            Err(_) => Err(wall_limit_exceeded()),
             Ok(Err(Broken::Oversized)) => Err(bad(
                 "resource_exhausted",
                 "Processor worker reply exceeds 64 MiB",

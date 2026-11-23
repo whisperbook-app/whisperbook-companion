@@ -3,10 +3,13 @@
 // event whose `done`/`total` carry the counter and whose `message` carries the
 // store path, then a `completed` event with a standard v1 result.
 // Payload modes: "crash" aborts; "sleep" writes <store>/sleeping.pid and sleeps
-// 30 s before answering; "chatty" prints to stdout before answering.
+// 30 s before answering; "chatty" prints to stdout before answering; "nap"
+// sleeps the payload's "ms" milliseconds and adds a second progress event,
+// message "window", whose done/total are the call's monotonic start/end in ms.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int calls = 0;
@@ -52,6 +55,20 @@ static void object(const char *json, const char *key, char *out, size_t cap) {
     out[n] = 0;
 }
 
+// Returns the integer value of "key":N in json, or 0.
+static long number(const char *json, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(json, pat);
+    return p ? atol(p + strlen(pat)) : 0;
+}
+
+static long long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 // Writes s into out as JSON string content, escaping quotes and backslashes.
 static void escape(const char *s, char *out, size_t cap) {
     size_t n = 0;
@@ -78,6 +95,14 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
         }
         sleep(30);
     }
+    long long started = now_ms();
+    int nap = strstr(invocation_json, "\"mode\":\"nap\"") != NULL;
+    if (nap) {
+        long ms = number(invocation_json, "ms");
+        struct timespec d = {ms / 1000, (ms % 1000) * 1000000L};
+        nanosleep(&d, NULL);
+    }
+    long long ended = now_ms();
     calls++;
     char exec_id[256], attempt[256], adapter[128], version[64];
     field(invocation_json, "execution_id", exec_id, sizeof exec_id);
@@ -90,19 +115,28 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
     size_t store_cap = 2 * strlen(store_path) + 4;
     char *store = malloc(store_cap);
     escape(store_path, store, store_cap);
-    size_t cap = strlen(profile) + strlen(store) + 2 * (sizeof exec_id + sizeof attempt) + 1024;
+    size_t cap = strlen(profile) + strlen(store) + 3 * (sizeof exec_id + sizeof attempt) + 1024;
     char *out = malloc(cap);
-    snprintf(out, cap,
+    size_t n = (size_t)snprintf(out, cap,
         "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":0,"
-        "\"type\":\"progress\",\"done\":%d,\"total\":%d,\"message\":\"%s\"}\n"
-        "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":1,"
+        "\"type\":\"progress\",\"done\":%d,\"total\":%d,\"message\":\"%s\"}\n",
+        exec_id, attempt, calls, calls, store);
+    int sequence = 1;
+    if (nap) {
+        n += (size_t)snprintf(out + n, cap - n,
+            "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":%d,"
+            "\"type\":\"progress\",\"done\":%lld,\"total\":%lld,"
+            "\"message\":\"window\"}\n",
+            exec_id, attempt, sequence++, started, ended);
+    }
+    snprintf(out + n, cap - n,
+        "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":%d,"
         "\"type\":\"completed\",\"result\":{\"input_dependencies\":[],"
         "\"output_refs\":[],\"coverage\":{\"status\":\"complete\"},"
         "\"implementation_provenance\":{\"adapter_id\":\"%s\","
         "\"adapter_version\":\"%s\",\"execution_profile\":%s,"
         "\"diagnostic\":true},\"quality_observations\":[]}}\n",
-        exec_id, attempt, calls, calls, store,
-        exec_id, attempt, adapter, version, profile);
+        exec_id, attempt, sequence, adapter, version, profile);
     free(store);
     free(profile);
     return out;

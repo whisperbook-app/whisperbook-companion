@@ -123,7 +123,11 @@ async fn call(host: &Host, method: &str, url: &str, body: Value) -> (u16, Value)
 }
 
 async fn submit(host: &Host, id: &str, mode: &str) {
-    let request = json!({"operation_id":"fake.run","operation_version":1,"payload":{"mode":mode},"input_artifacts":[],"required_features":[],"execution_profile":profile()});
+    submit_payload(host, id, json!({ "mode": mode })).await;
+}
+
+async fn submit_payload(host: &Host, id: &str, payload: Value) {
+    let request = json!({"operation_id":"fake.run","operation_version":1,"payload":payload,"input_artifacts":[],"required_features":[],"execution_profile":profile()});
     let body = json!({"execution_id":id,"book_id":"book-a","request":request});
     let (status, value) = call(host, "POST", "/v1/executions", body).await;
     assert_eq!(status, 200, "{value}");
@@ -325,4 +329,64 @@ fn library_module_validation() {
     }
     assert!(!dir.path().join("data").exists());
     open(module("max_workers", json!(8))).expect("a valid library module was refused");
+}
+
+/// The monotonic start and end (ms) of a `nap` call, from its "window" event.
+fn window(snapshot: &Value) -> (u64, u64) {
+    let event = snapshot["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "progress" && e["message"] == "window")
+        .unwrap_or_else(|| panic!("no window event in {snapshot}"))
+        .clone();
+    (
+        event["done"].as_u64().unwrap(),
+        event["total"].as_u64().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn queued_library_job_keeps_its_full_wall_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = open(library_config(dir.path())).unwrap();
+    // Two host workers, one library worker: one job waits for the other.
+    // Each nap fits the limit; nap plus wait does not.
+    host.set_wall_limit(Duration::from_millis(2000));
+    let workers = host.start_workers();
+    for id in ["a", "b"] {
+        submit_payload(&host, id, json!({"mode":"nap","ms":1200})).await;
+    }
+    let mut counts = vec![];
+    for id in ["a", "b"] {
+        let done = settled(&host, id, Duration::from_secs(20)).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        counts.push(calls(&done));
+    }
+    counts.sort();
+    assert_eq!(counts, [1, 2], "both jobs ran on the one warm worker");
+    stop(workers);
+}
+
+#[tokio::test]
+async fn one_worker_serves_concurrent_jobs_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = open(library_config(dir.path())).unwrap();
+    let workers = host.start_workers();
+    for id in ["x", "y"] {
+        submit_payload(&host, id, json!({"mode":"nap","ms":300})).await;
+    }
+    let x = settled(&host, "x", Duration::from_secs(20)).await;
+    let y = settled(&host, "y", Duration::from_secs(20)).await;
+    assert_eq!(x["state"], "completed", "{x}");
+    assert_eq!(y["state"], "completed", "{y}");
+    let mut counts = [calls(&x), calls(&y)];
+    counts.sort();
+    assert_eq!(counts, [1, 2], "max_workers 1 started a second worker");
+    let ((x0, x1), (y0, y1)) = (window(&x), window(&y));
+    assert!(
+        x1 <= y0 || y1 <= x0,
+        "calls overlapped: x {x0}..{x1}, y {y0}..{y1}"
+    );
+    stop(workers);
 }
