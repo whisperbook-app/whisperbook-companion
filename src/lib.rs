@@ -1,4 +1,5 @@
 mod strict_json;
+pub mod worker;
 use axum::{
     Json, Router,
     body::Bytes,

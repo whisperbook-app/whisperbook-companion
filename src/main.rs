@@ -16,6 +16,14 @@ enum Command {
         #[arg(long)]
         http_loopback: bool,
     },
+    /// Serve a processor's C library over stdin/stdout, loaded once.
+    Worker {
+        #[arg(long)]
+        library: std::path::PathBuf,
+        /// Symbol prefix, matching ^wb_[a-z]+$.
+        #[arg(long)]
+        prefix: String,
+    },
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,6 +35,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let config: Config = serde_json::from_slice(&std::fs::read(config)?)?;
             let host = Host::open(config)?;
             host.serve(http_loopback).await?;
+        }
+        Command::Worker { library, prefix } => {
+            whisperbook_companion::worker::run(&library, &prefix)?
         }
     }
     Ok(())
