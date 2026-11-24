@@ -61,6 +61,19 @@ pub struct Config {
     /// The executable run as `worker` for `library` modules; defaults to this one.
     #[serde(default)]
     pub worker_binary: Option<PathBuf>,
+    /// Whether paired clients may create and delete their own books.
+    #[serde(default)]
+    pub client_books: bool,
+    #[serde(default = "default_max_books")]
+    pub max_books_per_client: usize,
+    #[serde(default = "default_max_client_bytes")]
+    pub max_bytes_per_client: u64,
+}
+fn default_max_books() -> usize {
+    64
+}
+fn default_max_client_bytes() -> u64 {
+    4 * 1024 * 1024 * 1024
 }
 fn default_bind() -> SocketAddr {
     "127.0.0.1:9443".parse().unwrap()
@@ -250,6 +263,80 @@ fn forbidden() -> ApiError {
         message: "Scope does not grant this resource".into(),
     }
 }
+fn book_deleting() -> ApiError {
+    conflict("book_deleting", "The book is being deleted")
+}
+fn book_state(db: &Connection, client: &str, book: &str) -> Result<Option<String>, ApiError> {
+    db.query_row(
+        "SELECT state FROM client_books WHERE client=? AND book=?",
+        params![client, book],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(internal)
+}
+/// One-time rewrite of execution IDs to `"{client}/{id}"` in every table that
+/// is keyed by execution, and of the attempt stores named after them.
+fn migrate_execution_keys(db: &mut Connection, data_dir: &std::path::Path) -> Result<(), ApiError> {
+    let done: Option<String> = db
+        .query_row(
+            "SELECT value FROM metadata WHERE key='execution_keys'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if done.is_some() {
+        return Ok(());
+    }
+    let tx = db.transaction().map_err(internal)?;
+    // Longest first: a new key is longer than its old ID, so it can only equal
+    // an old ID that has already been rewritten.
+    let rows = {
+        let mut stmt = tx
+            .prepare("SELECT id,client,fence FROM executions ORDER BY length(id) DESC, id")
+            .map_err(internal)?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
+        })
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?
+    };
+    let mut renames = vec![];
+    for (old, client, _) in &rows {
+        let new = exec_key(client, old);
+        for sql in [
+            "UPDATE events SET execution=?1 WHERE execution=?2",
+            "UPDATE commands SET execution=?1 WHERE execution=?2",
+            "UPDATE executions SET id=?1 WHERE id=?2",
+        ] {
+            tx.execute(sql, params![new, old]).map_err(internal)?;
+        }
+        renames.push((old.clone(), new));
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('execution_keys','1')",
+        [],
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    let attempts = data_dir.join("attempts");
+    for ((old, new), (_, _, fence)) in renames.iter().zip(&rows) {
+        let from = attempts.join(format!("{}-{fence}", digest(old.as_bytes())));
+        if from.exists() {
+            let _ = fs::rename(
+                from,
+                attempts.join(format!("{}-{fence}", digest(new.as_bytes()))),
+            );
+        }
+    }
+    Ok(())
+}
 fn missing() -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
@@ -292,6 +379,27 @@ fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, String)> {
     Ok((length, hex::encode(hasher.finalize())))
 }
 /// The device of `path`, or of its nearest existing ancestor.
+/// A client ID is a path-free, URL-safe token: it prefixes every execution key.
+fn valid_client_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+fn valid_book_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+/// The ledger key of a client's execution; two clients never share one.
+fn exec_key(client: &str, execution_id: &str) -> String {
+    format!("{client}/{execution_id}")
+}
+/// The execution ID the client chose, from a ledger key. Client IDs hold no `/`.
+fn public_id(key: &str) -> &str {
+    key.split_once('/').map_or(key, |(_, id)| id)
+}
 fn nearest_device(path: &std::path::Path) -> std::io::Result<u64> {
     let mut path = if path.as_os_str().is_empty() {
         PathBuf::from(".")
@@ -360,12 +468,12 @@ impl Host {
         let mut ids = HashSet::new();
         let mut tokens = HashSet::new();
         for c in &config.clients {
-            if c.client_id.is_empty()
+            if !valid_client_id(&c.client_id)
                 || c.token.len() < 16
                 || !ids.insert(c.client_id.clone())
                 || !tokens.insert(c.token.clone())
             {
-                return Err("clients need unique IDs and tokens of at least 16 characters".into());
+                return Err("clients need unique IDs of 1..64 characters from [A-Za-z0-9._-] and tokens of at least 16 characters".into());
             }
         }
         if config.pairing_token.as_ref().is_some_and(|v| v.len() < 16) {
@@ -531,7 +639,7 @@ impl Host {
         }
         fs::create_dir_all(config.data_dir.join("objects"))?;
         fs::create_dir_all(config.data_dir.join("attempts"))?;
-        let db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
+        let mut db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -548,6 +656,7 @@ impl Host {
         CREATE TABLE IF NOT EXISTS events (execution TEXT, sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(execution,sequence));
         CREATE TABLE IF NOT EXISTS commands (execution TEXT, command_id TEXT, request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(execution,command_id));
         CREATE TABLE IF NOT EXISTS paired_clients (client TEXT PRIMARY KEY, token TEXT UNIQUE, books TEXT);
+        CREATE TABLE IF NOT EXISTS client_books (client TEXT, book TEXT, state TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(client,book));
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);")?;
         let has_attempt_sequence = {
             let mut stmt = db.prepare("PRAGMA table_info(executions)")?;
@@ -559,6 +668,7 @@ impl Host {
         if !has_attempt_sequence {
             db.execute_batch("ALTER TABLE executions ADD COLUMN attempt_next_sequence INTEGER NOT NULL DEFAULT 0; UPDATE executions SET attempt_next_sequence=COALESCE((SELECT MAX(CAST(json_extract(event,'$.sequence') AS INTEGER))+1 FROM events WHERE execution=executions.id AND json_extract(event,'$.attempt_id')=executions.id||'-attempt-'||MAX(executions.attempt,1)),0);")?;
         }
+        migrate_execution_keys(&mut db, &config.data_dir)?;
         let host = Self {
             inner: Arc::new(Inner {
                 config,
@@ -570,7 +680,99 @@ impl Host {
             }),
         };
         host.recover()?;
+        host.settle_deleting();
         Ok(host)
+    }
+    /// Finishes every `deleting` book whose executions have all stopped running:
+    /// removes its grants, events, executions and attempt stores, then every
+    /// host object no grant references. Failures are logged and retried at the
+    /// next trigger; callers never see them.
+    fn settle_deleting(&self) {
+        if let Err(e) = self.try_settle_deleting() {
+            eprintln!("book deletion sweep failed: {e}");
+        }
+    }
+    fn try_settle_deleting(&self) -> Result<(), ApiError> {
+        let mut db = self.inner.db.lock().unwrap();
+        let ready: Vec<(String, String)> = {
+            let mut stmt = db
+                .prepare("SELECT client,book FROM client_books WHERE state='deleting' AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.client=client_books.client AND e.book=client_books.book AND e.status='running')")
+                .map_err(internal)?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?
+        };
+        if ready.is_empty() {
+            return Ok(());
+        }
+        let tx = db.transaction().map_err(internal)?;
+        let mut keys = vec![];
+        for (client, book) in &ready {
+            let ids = {
+                let mut stmt = tx
+                    .prepare("SELECT id FROM executions WHERE client=? AND book=?")
+                    .map_err(internal)?;
+                stmt.query_map(params![client, book], |r| r.get::<_, String>(0))
+                    .map_err(internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(internal)?
+            };
+            for id in ids {
+                tx.execute("DELETE FROM events WHERE execution=?", [&id])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM commands WHERE execution=?", [&id])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM executions WHERE id=?", [&id])
+                    .map_err(internal)?;
+                keys.push(id);
+            }
+            tx.execute(
+                "DELETE FROM grants WHERE client=? AND book=?",
+                params![client, book],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "DELETE FROM client_books WHERE client=? AND book=?",
+                params![client, book],
+            )
+            .map_err(internal)?;
+        }
+        tx.execute(
+            "DELETE FROM artifacts WHERE hash NOT IN (SELECT hash FROM grants)",
+            [],
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        // The ledger no longer references any of this: remove the files. The db
+        // lock is still held, so no upload or import is mid-write.
+        let attempts = self.inner.config.data_dir.join("attempts");
+        for key in keys {
+            let prefix = format!("{}-", digest(key.as_bytes()));
+            if let Ok(entries) = fs::read_dir(&attempts) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
+        let known: HashSet<String> = {
+            let mut stmt = db.prepare("SELECT hash FROM artifacts").map_err(internal)?;
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .map_err(internal)?
+                .collect::<Result<HashSet<_>, _>>()
+                .map_err(internal)?
+        };
+        if let Ok(entries) = fs::read_dir(self.inner.config.data_dir.join("objects")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if valid_hash(&name) && !known.contains(&name) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
     }
     fn recover(&self) -> Result<(), ApiError> {
         let mut db = self.inner.db.lock().unwrap();
@@ -590,7 +792,7 @@ impl Host {
             append_event(
                 &tx,
                 &id,
-                json!({"execution_id":id,"attempt_id":format!("{id}-attempt-{attempt}"),"type":"failed","error":error}),
+                json!({"execution_id":public_id(&id),"attempt_id":format!("{}-attempt-{attempt}",public_id(&id)),"type":"failed","error":error}),
                 self.inner.config.retained_events,
             )?;
         }
@@ -609,6 +811,8 @@ impl Host {
         let protected = Router::new()
             .route("/v1/capabilities", get(capabilities))
             .route("/v1/artifacts/{hash}", get(get_artifact).put(put_artifact))
+            .route("/v1/books", post(create_book))
+            .route("/v1/books/{id}", axum::routing::delete(delete_book))
             .route("/v1/executions", post(submit))
             .route("/v1/executions/{id}", get(snapshot))
             .route("/v1/executions/{id}/events", get(observe))
@@ -803,10 +1007,28 @@ impl Host {
         })
     }
     fn book_scope(&self, client: &Client, book: &str) -> Result<(), ApiError> {
-        if book.is_empty() || !client.book_ids.iter().any(|b| b == book) {
+        if book.is_empty() {
             return Err(forbidden());
         }
-        Ok(())
+        if client.book_ids.iter().any(|b| b == book) {
+            return Ok(());
+        }
+        let db = self.inner.db.lock().unwrap();
+        self.book_scope_db(&db, client, book)
+    }
+    /// A configured book, or one the client created and has not begun deleting.
+    fn book_scope_db(&self, db: &Connection, client: &Client, book: &str) -> Result<(), ApiError> {
+        if book.is_empty() {
+            return Err(forbidden());
+        }
+        if client.book_ids.iter().any(|b| b == book) {
+            return Ok(());
+        }
+        match book_state(db, &client.client_id, book)?.as_deref() {
+            Some("active") => Ok(()),
+            Some(_) => Err(book_deleting()),
+            None => Err(forbidden()),
+        }
     }
     /// Whether `r` is one of the resident model assets of module `adapter_id`.
     fn resident(&self, adapter_id: &str, r: &ArtifactRef) -> bool {
@@ -1008,7 +1230,7 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
         .as_ref()
         .ok_or_else(forbidden)?;
     if !constant_eq(expected.as_bytes(), request.pairing_token.as_bytes())
-        || request.client_id.is_empty()
+        || !valid_client_id(&request.client_id)
     {
         return Err(forbidden());
     }
@@ -1059,6 +1281,114 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
         json!({"client_id":request.client_id,"token":token,"book_ids":host.inner.config.pairing_book_ids}),
     ))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookRequest {
+    book_id: String,
+}
+async fn create_book(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let client = host.authenticate(&headers)?;
+    let request: BookRequest = decode_json(&bytes)?;
+    host.create_book_for(&client, &request.book_id).map(Json)
+}
+async fn delete_book(
+    State(host): State<Host>,
+    Path(book): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = host.authenticate(&headers)?;
+    host.delete_book_for(&client, &book).map(Json)
+}
+impl Host {
+    fn require_client_books(&self) -> Result<(), ApiError> {
+        if self.inner.config.client_books {
+            return Ok(());
+        }
+        Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "client_books_disabled",
+            message: "This host does not let clients create books".into(),
+        })
+    }
+    fn create_book_for(&self, client: &Client, book: &str) -> Result<Value, ApiError> {
+        self.require_client_books()?;
+        if !valid_book_id(book) {
+            return Err(bad(
+                "invalid_book_id",
+                "book_id must be 1..128 characters from [A-Za-z0-9._:-]",
+            ));
+        }
+        if client.book_ids.iter().any(|b| b == book) {
+            return Ok(json!({"book_id":book,"state":"active"}));
+        }
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        match book_state(&tx, &client.client_id, book)?.as_deref() {
+            Some("active") => {}
+            Some(_) => return Err(book_deleting()),
+            None => {
+                let owned: usize = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM client_books WHERE client=?",
+                        [&client.client_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if owned >= self.inner.config.max_books_per_client {
+                    return Err(conflict(
+                        "book_limit",
+                        "This client already has the most books the host allows",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO client_books VALUES(?,?,'active',?)",
+                    params![client.client_id, book, now()],
+                )
+                .map_err(internal)?;
+            }
+        }
+        tx.commit().map_err(internal)?;
+        Ok(json!({"book_id":book,"state":"active"}))
+    }
+    fn delete_book_for(&self, client: &Client, book: &str) -> Result<Value, ApiError> {
+        self.require_client_books()?;
+        if client.book_ids.iter().any(|b| b == book) {
+            return Err(forbidden());
+        }
+        {
+            let mut db = self.inner.db.lock().unwrap();
+            let tx = db.transaction().map_err(internal)?;
+            if book_state(&tx, &client.client_id, book)?.is_none() {
+                return Ok(json!({"book_id":book,"state":"deleted"}));
+            }
+            tx.execute(
+                "UPDATE client_books SET state='deleting' WHERE client=? AND book=?",
+                params![client.client_id, book],
+            )
+            .map_err(internal)?;
+            let error =
+                json!({"code":"cancelled","message":"The book is being deleted","retryable":false});
+            tx.execute(
+                "UPDATE executions SET status='cancelled',revision=revision+1,fence=fence+1,lease=0,error=? WHERE client=? AND book=? AND status='queued'",
+                params![error.to_string(), client.client_id, book],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+        }
+        self.settle_deleting();
+        let db = self.inner.db.lock().unwrap();
+        let state = if book_state(&db, &client.client_id, book)?.is_some() {
+            "deleting"
+        } else {
+            "deleted"
+        };
+        Ok(json!({"book_id":book,"state":state}))
+    }
+}
 async fn capabilities(
     State(host): State<Host>,
     headers: HeaderMap,
@@ -1106,6 +1436,31 @@ async fn put_artifact(
     validate_json_artifact(&reference, &bytes)?;
     let mut db = host.inner.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
+    host.book_scope_db(&tx, &client, &q.book_id)?;
+    let held: bool = tx
+        .query_row(
+            "SELECT 1 FROM grants WHERE client=? AND hash=?",
+            params![client.client_id, reference.sha256],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(internal)?
+        .is_some();
+    if !held {
+        let used: u64 = tx
+            .query_row(
+                "SELECT COALESCE(SUM(json_extract(a.reference,'$.byte_length')),0) FROM artifacts a WHERE a.hash IN (SELECT hash FROM grants WHERE client=?)",
+                [&client.client_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if used.saturating_add(reference.byte_length) > host.inner.config.max_bytes_per_client {
+            return Err(conflict(
+                "quota_exceeded",
+                "This client's stored bytes would exceed its limit",
+            ));
+        }
+    }
     let existing: Option<String> = tx
         .query_row(
             "SELECT reference FROM artifacts WHERE hash=?",
@@ -1382,12 +1737,14 @@ impl Host {
             ));
         }
         let canonical = String::from_utf8(canonical(&request.request)?).map_err(internal)?;
+        let key = exec_key(&client.client_id, &request.execution_id);
         let mut db = self.inner.db.lock().unwrap();
         let tx = db.transaction().map_err(internal)?;
+        self.book_scope_db(&tx, client, &request.book_id)?;
         let existing: Option<(String, String, String)> = tx
             .query_row(
                 "SELECT client,book,request FROM executions WHERE id=?",
-                [&request.execution_id],
+                [&key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -1402,12 +1759,7 @@ impl Host {
                     "execution_id is already bound to a different immutable request",
                 ));
             }
-            return execution_envelope(
-                &tx,
-                &request.execution_id,
-                None,
-                self.inner.config.retained_events,
-            );
+            return execution_envelope(&tx, &key, None, self.inner.config.retained_events);
         }
         let granted: HashSet<_> = refs.iter().cloned().collect();
         let resident = self.resident_model_assets(&request.request)?;
@@ -1434,38 +1786,30 @@ impl Host {
         }
         tx.execute(
             "INSERT INTO executions(id,client,book,request,status) VALUES(?,?,?,?,'queued')",
-            params![
-                request.execution_id,
-                client.client_id,
-                request.book_id,
-                canonical
-            ],
+            params![key, client.client_id, request.book_id, canonical],
         )
         .map_err(internal)?;
-        let envelope = execution_envelope(
-            &tx,
-            &request.execution_id,
-            None,
-            self.inner.config.retained_events,
-        )?;
+        let envelope = execution_envelope(&tx, &key, None, self.inner.config.retained_events)?;
         tx.commit().map_err(internal)?;
         Ok(envelope)
     }
 }
-fn assert_owner(db: &Connection, client: &Client, id: &str) -> Result<(), ApiError> {
-    let owner: Option<(String, String)> = db
-        .query_row("SELECT client,book FROM executions WHERE id=?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+/// The ledger key of the client's own execution `id`, or 404.
+fn assert_owner(db: &Connection, client: &Client, id: &str) -> Result<String, ApiError> {
+    let key = exec_key(&client.client_id, id);
+    let book: Option<String> = db
+        .query_row("SELECT book FROM executions WHERE id=?", [&key], |r| {
+            r.get(0)
         })
         .optional()
         .map_err(internal)?;
-    let Some((owner, book)) = owner else {
+    let Some(book) = book else {
         return Err(missing());
     };
-    if owner != client.client_id || !client.book_ids.contains(&book) {
+    if !client.book_ids.contains(&book) && book_state(db, &client.client_id, &book)?.is_none() {
         return Err(missing());
     }
-    Ok(())
+    Ok(key)
 }
 fn execution_envelope(
     db: &Connection,
@@ -1499,9 +1843,10 @@ fn execution_envelope(
         .into_iter()
         .map(dbjson)
         .collect::<Vec<_>>();
-    let mut snapshot = json!({"execution_id":id,"request_digest":digest(request.as_bytes()),"state":if status=="worker_lost"{"failed"}else{&status},"last_sequence":attempt_sequence as i64-1,"fence":fence,"events":events});
+    let public = public_id(id);
+    let mut snapshot = json!({"execution_id":public,"request_digest":digest(request.as_bytes()),"state":if status=="worker_lost"{"failed"}else{&status},"last_sequence":attempt_sequence as i64-1,"fence":fence,"events":events});
     if attempt > 0 {
-        snapshot["attempt_id"] = json!(format!("{id}-attempt-{attempt}"));
+        snapshot["attempt_id"] = json!(format!("{public}-attempt-{attempt}"));
     }
     if status == "running" {
         snapshot["lease_expires_at_ms"] = json!(lease * 1000);
@@ -1523,8 +1868,8 @@ async fn snapshot(
 ) -> Result<Json<Value>, ApiError> {
     let client = host.authenticate(&headers)?;
     let db = host.inner.db.lock().unwrap();
-    assert_owner(&db, &client, &id)?;
-    execution_envelope(&db, &id, None, host.inner.config.retained_events).map(Json)
+    let key = assert_owner(&db, &client, &id)?;
+    execution_envelope(&db, &key, None, host.inner.config.retained_events).map(Json)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1539,8 +1884,8 @@ async fn observe(
 ) -> Result<Json<Value>, ApiError> {
     let client = host.authenticate(&headers)?;
     let db = host.inner.db.lock().unwrap();
-    assert_owner(&db, &client, &id)?;
-    execution_envelope(&db, &id, q.cursor, host.inner.config.retained_events).map(Json)
+    let key = assert_owner(&db, &client, &id)?;
+    execution_envelope(&db, &key, q.cursor, host.inner.config.retained_events).map(Json)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1563,7 +1908,17 @@ impl Host {
     fn control_for(
         &self,
         client: &Client,
-        id: &str,
+        public: &str,
+        request: ControlRequest,
+    ) -> Result<Value, ApiError> {
+        let result = self.control_inner(client, public, request);
+        self.settle_deleting();
+        result
+    }
+    fn control_inner(
+        &self,
+        client: &Client,
+        public: &str,
         request: ControlRequest,
     ) -> Result<Value, ApiError> {
         if request.command_id.is_empty() {
@@ -1575,7 +1930,8 @@ impl Host {
         let canonical = String::from_utf8(canonical).map_err(internal)?;
         let mut db = self.inner.db.lock().unwrap();
         let tx = db.transaction().map_err(internal)?;
-        assert_owner(&tx, client, id)?;
+        let key = assert_owner(&tx, client, public)?;
+        let id = key.as_str();
         let prior: Option<(String, String)> = tx
             .query_row(
                 "SELECT request,response FROM commands WHERE execution=? AND command_id=?",
@@ -1620,11 +1976,15 @@ impl Host {
                 append_event(
                     &tx,
                     id,
-                    json!({"execution_id":id,"attempt_id":format!("{id}-attempt-{}",attempt.max(1)),"type":"cancelled","error":error}),
+                    json!({"execution_id":public,"attempt_id":format!("{public}-attempt-{}",attempt.max(1)),"type":"cancelled","error":error}),
                     self.inner.config.retained_events,
                 )?;
             }
             "retry" => {
+                let book: String = tx
+                    .query_row("SELECT book FROM executions WHERE id=?", [id], |r| r.get(0))
+                    .map_err(internal)?;
+                self.book_scope_db(&tx, client, &book)?;
                 if status != "worker_lost" && status != "failed" {
                     return Err(conflict(
                         "retry_not_allowed",
@@ -1726,6 +2086,18 @@ impl Host {
         message: &str,
         retryable: bool,
     ) -> Result<(), ApiError> {
+        let result = self.fail_attempt_inner(id, fence, code, message, retryable);
+        self.settle_deleting();
+        result
+    }
+    fn fail_attempt_inner(
+        &self,
+        id: &str,
+        fence: u64,
+        code: &str,
+        message: &str,
+        retryable: bool,
+    ) -> Result<(), ApiError> {
         let mut db = self.inner.db.lock().unwrap();
         let tx = db.transaction().map_err(internal)?;
         let attempt: Option<u32> = tx
@@ -1756,10 +2128,15 @@ impl Host {
         append_event(
             &tx,
             id,
-            json!({"execution_id":id,"attempt_id":format!("{id}-attempt-{attempt}"),"type":"failed","error":error}),
+            json!({"execution_id":public_id(id),"attempt_id":format!("{}-attempt-{attempt}",public_id(id)),"type":"failed","error":error}),
             self.inner.config.retained_events,
         )?;
         tx.commit().map_err(internal)
+    }
+}
+impl Claim {
+    fn public(&self) -> &str {
+        public_id(&self.id)
     }
 }
 struct Claim {
@@ -1808,7 +2185,7 @@ impl Host {
             .find(|m| m.adapter_id == adapter)
             .unwrap()
             .clone();
-        let attempt_id = format!("{}-attempt-{}", claim.id, claim.attempt);
+        let attempt_id = format!("{}-attempt-{}", claim.public(), claim.attempt);
         let store = self.inner.config.data_dir.join("attempts").join(format!(
             "{}-{}",
             digest(claim.id.as_bytes()),
@@ -1850,7 +2227,7 @@ impl Host {
             }
         }
         let invocation =
-            json!({"execution_id":claim.id,"attempt_id":attempt_id,"request":claim.request});
+            json!({"execution_id":claim.public(),"attempt_id":attempt_id,"request":claim.request});
         let mut events = AttemptEvents {
             claim: &claim,
             store: &store,
@@ -2020,7 +2397,7 @@ impl Host {
         })?;
         validate_event(
             &event,
-            &events.claim.id,
+            events.claim.public(),
             &events.attempt_id,
             events.expected,
         )?;
@@ -2054,6 +2431,16 @@ impl Host {
         Ok(())
     }
     fn publish(
+        &self,
+        claim: &Claim,
+        store: &std::path::Path,
+        event: Value,
+    ) -> Result<(), ApiError> {
+        let result = self.publish_inner(claim, store, event);
+        self.settle_deleting();
+        result
+    }
+    fn publish_inner(
         &self,
         claim: &Claim,
         store: &std::path::Path,

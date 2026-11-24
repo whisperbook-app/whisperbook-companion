@@ -4,9 +4,22 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 fn config(dir: &std::path::Path) -> Config {
-    serde_json::from_value(json!({"data_dir":dir,"clients":[{"client_id":"alice","token":"alice-test-token-123456","book_ids":["book-a"]},{"client_id":"bob","token":"bob-test-token-12345678","book_ids":["book-b"]}],"workers":2,"retained_events":2,"modules":[{"adapter_id":"test","binary":"/usr/bin/python3","args":[dir.parent().unwrap().join("processor.py")],"operations":["document.capture"]}]})).unwrap()
+    config_with(dir, json!({}))
+}
+fn config_with(dir: &std::path::Path, extra: Value) -> Config {
+    let mut base = config_value(dir);
+    base.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(base).unwrap()
+}
+fn config_value(dir: &std::path::Path) -> Value {
+    json!({"data_dir":dir,"clients":[{"client_id":"alice","token":"alice-test-token-123456","book_ids":["book-a"]},{"client_id":"bob","token":"bob-test-token-12345678","book_ids":["book-b"]}],"workers":2,"retained_events":2,"modules":[{"adapter_id":"test","binary":"/usr/bin/python3","args":[dir.parent().unwrap().join("processor.py")],"operations":["document.capture"]}]})
 }
 fn fixture() -> (tempfile::TempDir, Host) {
+    fixture_with(json!({}))
+}
+fn fixture_with(extra: Value) -> (tempfile::TempDir, Host) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("processor.py"),r#"import json,sys,time,pathlib,hashlib
 if sys.argv[1]=='describe':
@@ -30,7 +43,7 @@ if mode in ('missing','mismatch','output'):
 result={'input_dependencies':r['input_artifacts'],'output_refs':outputs,'coverage':{'status':'complete'},'implementation_provenance':{'adapter_id':'test','adapter_version':'0.1.0','execution_profile':r['execution_profile'],'diagnostic':True},'quality_observations':[]}
 print(json.dumps({'execution_id':v['execution_id'],'attempt_id':v['attempt_id'],'sequence':sequence,'type':'completed','result':result}),flush=True)
 "#).unwrap();
-    let host = Host::open(config(&dir.path().join("data"))).unwrap();
+    let host = Host::open(config_with(&dir.path().join("data"), extra)).unwrap();
     (dir, host)
 }
 fn client(host: &Host) -> Client {
@@ -47,11 +60,17 @@ fn submission(id: &str, mode: &str) -> SubmitRequest {
     }
 }
 fn completed(claim: &Claim) -> Value {
-    json!({"execution_id":claim.id,"attempt_id":format!("{}-attempt-{}",claim.id,claim.attempt),"sequence":0,"type":"completed","result":{"input_dependencies":[],"output_refs":[],"coverage":{"status":"complete"},"implementation_provenance":{"adapter_id":"test","adapter_version":"0.1.0","execution_profile":claim.request["execution_profile"],"diagnostic":true},"quality_observations":[]}})
+    json!({"execution_id":claim.public(),"attempt_id":format!("{}-attempt-{}",claim.public(),claim.attempt),"sequence":0,"type":"completed","result":{"input_dependencies":[],"output_refs":[],"coverage":{"status":"complete"},"implementation_provenance":{"adapter_id":"test","adapter_version":"0.1.0","execution_profile":claim.request["execution_profile"],"diagnostic":true},"quality_observations":[]}})
 }
 fn current(host: &Host, id: &str) -> Value {
     let db = host.inner.db.lock().unwrap();
-    execution_envelope(&db, id, None, host.inner.config.retained_events).unwrap()
+    execution_envelope(
+        &db,
+        &format!("alice/{id}"),
+        None,
+        host.inner.config.retained_events,
+    )
+    .unwrap()
 }
 async fn call(
     host: &Host,
@@ -318,7 +337,7 @@ fn observation_cursor_expiry_returns_current_snapshot() {
         host.publish(&claim,std::path::Path::new("unused"),json!({"execution_id":"events","attempt_id":"events-attempt-1","sequence":i,"type":"progress","done":i,"total":5})).unwrap();
     }
     let db = host.inner.db.lock().unwrap();
-    let value = execution_envelope(&db, "events", Some(0), 2).unwrap();
+    let value = execution_envelope(&db, "alice/events", Some(0), 2).unwrap();
     assert_eq!(value["cursor_expired"], true);
     assert_eq!(value["next_cursor"], 5);
     assert_eq!(value["snapshot"]["events"].as_array().unwrap().len(), 2);
@@ -478,17 +497,23 @@ fn expired_lease_and_attempt_limit_are_enforced() {
         .db
         .lock()
         .unwrap()
-        .execute("UPDATE executions SET lease=0 WHERE id='lease'", [])
+        .execute("UPDATE executions SET lease=0 WHERE id='alice/lease'", [])
         .unwrap();
-    assert!(!host.renew("lease", claim.fence).unwrap());
+    assert!(!host.renew("alice/lease", claim.fence).unwrap());
     assert_eq!(
         host.publish(&claim, std::path::Path::new("unused"), completed(&claim))
             .unwrap_err()
             .code,
         "stale_fence"
     );
-    host.fail_attempt("lease", claim.fence, "unavailable", "Worker lost", true)
-        .unwrap();
+    host.fail_attempt(
+        "alice/lease",
+        claim.fence,
+        "unavailable",
+        "Worker lost",
+        true,
+    )
+    .unwrap();
     for i in 0..2 {
         let revision = current(&host, "lease")["revision"].as_u64().unwrap();
         host.control_for(
@@ -503,8 +528,14 @@ fn expired_lease_and_attempt_limit_are_enforced() {
         .unwrap();
         let next = host.claim_next().unwrap().unwrap();
         assert!(next.fence > claim.fence);
-        host.fail_attempt("lease", next.fence, "unavailable", "Worker lost", true)
-            .unwrap();
+        host.fail_attempt(
+            "alice/lease",
+            next.fence,
+            "unavailable",
+            "Worker lost",
+            true,
+        )
+        .unwrap();
     }
     let revision = current(&host, "lease")["revision"].as_u64().unwrap();
     assert_eq!(
@@ -784,4 +815,328 @@ fn retired_host_releases_lock_despite_inherited_descriptor() {
         "The new live host must retain exclusivity"
     );
     drop(reopened);
+}
+
+fn bob(host: &Host) -> Client {
+    host.inner.config.clients[1].clone()
+}
+const ALICE: &str = "alice-test-token-123456";
+const BOB: &str = "bob-test-token-12345678";
+fn books_on() -> Value {
+    json!({"client_books":true})
+}
+async fn create_book(host: &Host, token: &str, book: &str) -> (StatusCode, Value) {
+    call(
+        host,
+        "POST",
+        "/v1/books",
+        Some(token),
+        json!({"book_id":book}),
+    )
+    .await
+}
+async fn put(host: &Host, token: &str, book: &str, bytes: &[u8]) -> StatusCode {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/artifacts/{}?book_id={book}", digest(bytes)))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-artifact-schema-id", "whisperbook.text_bytes")
+        .header("x-artifact-schema-version", "1")
+        .header("x-artifact-media-type", "text/plain")
+        .header("x-artifact-byte-length", bytes.len().to_string())
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+    host.router().oneshot(req).await.unwrap().status()
+}
+async fn fetch(host: &Host, token: &str, book: &str, bytes: &[u8]) -> StatusCode {
+    let req = Request::builder()
+        .uri(format!("/v1/artifacts/{}?book_id={book}", digest(bytes)))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    host.router().oneshot(req).await.unwrap().status()
+}
+fn sub(id: &str, book: &str, mode: &str) -> SubmitRequest {
+    SubmitRequest {
+        execution_id: id.into(),
+        book_id: book.into(),
+        request: request(mode),
+    }
+}
+fn count(host: &Host, sql: &str) -> i64 {
+    host.inner
+        .db
+        .lock()
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn client_creates_and_uses_its_own_book() {
+    let (_dir, host) = fixture_with(books_on());
+    assert_eq!(
+        host.submit_for(&client(&host), sub("e1", "mine", "ok"))
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    let (status, body) = create_book(&host, ALICE, "mine").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"book_id":"mine","state":"active"}));
+    assert_eq!(create_book(&host, ALICE, "mine").await.1["state"], "active");
+    assert_eq!(put(&host, ALICE, "mine", b"hello").await, StatusCode::OK);
+    assert_eq!(fetch(&host, ALICE, "mine", b"hello").await, StatusCode::OK);
+    let envelope = host
+        .submit_for(&client(&host), sub("e1", "mine", "ok"))
+        .unwrap();
+    assert_eq!(envelope["snapshot"]["execution_id"], "e1");
+    let (status, snap) = call(&host, "GET", "/v1/executions/e1", Some(ALICE), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snap["snapshot"]["execution_id"], "e1");
+}
+
+#[tokio::test]
+async fn two_clients_same_ids_are_apart() {
+    let (_dir, host) = fixture_with(books_on());
+    for t in [ALICE, BOB] {
+        assert_eq!(create_book(&host, t, "book-x").await.0, StatusCode::OK);
+    }
+    let a = host
+        .submit_for(&client(&host), sub("e1", "book-x", "ok"))
+        .unwrap();
+    let b = host
+        .submit_for(&bob(&host), sub("e1", "book-x", "slow"))
+        .unwrap();
+    assert_eq!(a["snapshot"]["execution_id"], "e1");
+    assert_eq!(b["snapshot"]["execution_id"], "e1");
+    assert_ne!(
+        a["snapshot"]["request_digest"],
+        b["snapshot"]["request_digest"]
+    );
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM executions"), 2);
+    let (_, sa) = call(&host, "GET", "/v1/executions/e1", Some(ALICE), Value::Null).await;
+    let (_, sb) = call(&host, "GET", "/v1/executions/e1", Some(BOB), Value::Null).await;
+    assert_eq!(
+        sa["snapshot"]["request_digest"],
+        a["snapshot"]["request_digest"]
+    );
+    assert_eq!(
+        sb["snapshot"]["request_digest"],
+        b["snapshot"]["request_digest"]
+    );
+    assert_eq!(
+        put(&host, ALICE, "book-x", b"alice-secret").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fetch(&host, ALICE, "book-x", b"alice-secret").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fetch(&host, BOB, "book-x", b"alice-secret").await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn book_limit_and_quota() {
+    let (_dir, host) = fixture_with(
+        json!({"client_books":true,"max_books_per_client":2,"max_bytes_per_client":10}),
+    );
+    assert_eq!(create_book(&host, ALICE, "b1").await.0, StatusCode::OK);
+    assert_eq!(create_book(&host, ALICE, "b2").await.0, StatusCode::OK);
+    let (status, body) = create_book(&host, ALICE, "b3").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "book_limit");
+    assert_eq!(create_book(&host, ALICE, "b2").await.0, StatusCode::OK);
+    assert_eq!(create_book(&host, BOB, "b3").await.0, StatusCode::OK);
+    assert_eq!(put(&host, ALICE, "b1", b"123456").await, StatusCode::OK);
+    assert_eq!(put(&host, ALICE, "b1", b"123456").await, StatusCode::OK);
+    assert_eq!(put(&host, ALICE, "b2", b"123456").await, StatusCode::OK);
+    assert_eq!(
+        put(&host, ALICE, "b2", b"abcdef").await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(put(&host, ALICE, "b2", b"abcd").await, StatusCode::OK);
+    assert_eq!(put(&host, BOB, "b3", b"abcdef").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn delete_waits_for_running_then_removes_objects() {
+    let (_dir, host) = fixture_with(books_on());
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    assert_eq!(
+        put(&host, ALICE, "mine", b"only-alice").await,
+        StatusCode::OK
+    );
+    assert_eq!(put(&host, ALICE, "mine", b"shared").await, StatusCode::OK);
+    assert_eq!(put(&host, BOB, "book-b", b"shared").await, StatusCode::OK);
+    host.submit_for(&client(&host), sub("running", "mine", "slow"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.submit_for(&client(&host), sub("queued", "mine", "ok"))
+        .unwrap();
+    let (status, body) = call(&host, "DELETE", "/v1/books/mine", Some(ALICE), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"book_id":"mine","state":"deleting"}));
+    let only = host.object_path(&digest(b"only-alice"));
+    assert!(only.exists());
+    assert_eq!(
+        host.submit_for(&client(&host), sub("late", "mine", "ok"))
+            .unwrap_err()
+            .code,
+        "book_deleting"
+    );
+    assert_eq!(
+        put(&host, ALICE, "mine", b"more").await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(host.claim_next().unwrap().map(|c| c.id), None);
+    host.execute(claim).await.unwrap();
+    assert!(!only.exists());
+    assert!(host.object_path(&digest(b"shared")).exists());
+    assert_eq!(fetch(&host, BOB, "book-b", b"shared").await, StatusCode::OK);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM executions"), 0);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM events"), 0);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM client_books"), 0);
+    assert_eq!(
+        count(&host, "SELECT COUNT(*) FROM grants WHERE client='alice'"),
+        0
+    );
+    let attempts = host.inner.config.data_dir.join("attempts");
+    assert_eq!(fs::read_dir(attempts).unwrap().count(), 0);
+    let (status, body) = call(&host, "DELETE", "/v1/books/mine", Some(ALICE), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "deleted");
+    assert_eq!(
+        call(
+            &host,
+            "GET",
+            "/v1/executions/running",
+            Some(ALICE),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn delete_without_running_jobs_is_immediate_and_scoped() {
+    let (_dir, host) = fixture_with(books_on());
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    assert_eq!(put(&host, ALICE, "mine", b"gone").await, StatusCode::OK);
+    assert_eq!(put(&host, ALICE, "book-a", b"kept").await, StatusCode::OK);
+    let (_, body) = call(&host, "DELETE", "/v1/books/mine", Some(ALICE), Value::Null).await;
+    assert_eq!(body["state"], "deleted");
+    assert!(!host.object_path(&digest(b"gone")).exists());
+    assert!(host.object_path(&digest(b"kept")).exists());
+    assert_eq!(
+        call(
+            &host,
+            "DELETE",
+            "/v1/books/book-a",
+            Some(ALICE),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn client_books_off_forbids_create() {
+    let (_dir, host) = fixture();
+    assert_eq!(
+        create_book(&host, ALICE, "mine").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&host, "DELETE", "/v1/books/mine", Some(ALICE), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        create_book(&host, "bad", "mine").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
+fn invalid_client_ids_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir.path().join("data"));
+    cfg.clients[0].client_id = "al/ice".into();
+    assert!(Host::open(cfg).is_err());
+}
+
+#[test]
+fn old_execution_ids_survive_migration() {
+    let (dir, host) = fixture();
+    host.submit_for(&client(&host), submission("legacy/x", "ok"))
+        .unwrap();
+    host.control_for(
+        &client(&host),
+        "legacy/x",
+        ControlRequest {
+            command_id: "c1".into(),
+            expected_revision: 0,
+            action: "cancel".into(),
+        },
+    )
+    .unwrap();
+    drop(host);
+    let data = dir.path().join("data");
+    {
+        let db = Connection::open(data.join("ledger.sqlite3")).unwrap();
+        db.execute_batch("UPDATE executions SET id=substr(id,7); UPDATE events SET execution=substr(execution,7); UPDATE commands SET execution=substr(execution,7); DELETE FROM metadata WHERE key='execution_keys';").unwrap();
+    }
+    let host = Host::open(config(&data)).unwrap();
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM executions WHERE id='alice/legacy/x'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM events WHERE execution='alice/legacy/x'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM commands WHERE execution='alice/legacy/x'"
+        ),
+        1
+    );
+    drop(host);
+    let host = Host::open(config(&data)).unwrap();
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM executions WHERE id='alice/legacy/x'"
+        ),
+        1
+    );
+    let again = host
+        .control_for(
+            &client(&host),
+            "legacy/x",
+            ControlRequest {
+                command_id: "c1".into(),
+                expected_revision: 0,
+                action: "cancel".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(again["snapshot"]["execution_id"], "legacy/x");
+    assert_eq!(again["snapshot"]["state"], "cancelled");
 }
