@@ -374,12 +374,47 @@ fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiErr
 /// The certificate's names: the loopback defaults plus the configured ones, deduplicated.
 fn dev_cert_name_list(extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into()];
-    for name in extra {
-        if !names.contains(name) {
-            names.push(name.clone());
+    // Sorted, so reordering the configured names never replaces the certificate.
+    let mut more: Vec<String> = extra
+        .iter()
+        .filter(|n| !names.contains(n))
+        .cloned()
+        .collect();
+    more.sort();
+    more.dedup();
+    names.extend(more);
+    names
+}
+/// Which certificate `serve` presents, shared with `invite`.
+struct CertPlan {
+    cert: PathBuf,
+    key: PathBuf,
+    /// Development certificate only: the names file and the wanted/recorded names.
+    dev: Option<(PathBuf, String, String)>,
+}
+impl CertPlan {
+    fn of(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
+        match (&config.tls_cert, &config.tls_key) {
+            (Some(c), Some(k)) => Ok(Self {
+                cert: c.clone(),
+                key: k.clone(),
+                dev: None,
+            }),
+            (None, None) => {
+                let names_file = config.data_dir.join("dev-cert-names.txt");
+                let wanted = dev_cert_name_list(&config.dev_cert_names).join("\n");
+                // A certificate made before names were recorded had the two defaults.
+                let recorded = fs::read_to_string(&names_file)
+                    .unwrap_or_else(|_| "localhost\n127.0.0.1".into());
+                Ok(Self {
+                    cert: config.data_dir.join("dev-cert.pem"),
+                    key: config.data_dir.join("dev-key.pem"),
+                    dev: Some((names_file, wanted, recorded)),
+                })
+            }
+            _ => Err("tls_cert and tls_key must be configured together".into()),
         }
     }
-    names
 }
 fn dev_certificate(extra: &[String]) -> Result<rcgen::CertifiedKey, Box<dyn std::error::Error>> {
     let mut sans = Vec::new();
@@ -428,6 +463,26 @@ pub fn create_invite(config: &Config, client: &str) -> Result<Value, Box<dyn std
         )?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS invites (token_sha256 TEXT PRIMARY KEY, client TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, consumed INTEGER);")?;
+    // Decide the certificate first: a failure must not replace an earlier invite.
+    let plan = CertPlan::of(config)?;
+    let mut fingerprint = Value::Null;
+    let mut note = None;
+    match &plan.dev {
+        None => fingerprint = json!(pem_fingerprint(&plan.cert)?),
+        Some((_, wanted, recorded)) => {
+            if !plan.cert.exists() || !plan.key.exists() {
+                note = Some(
+                    "no certificate exists yet; the server creates one at first start and prints its fingerprint",
+                );
+            } else if wanted != recorded {
+                note = Some(
+                    "dev_cert_names changed; restart serve (it regenerates the certificate), then run invite again",
+                );
+            } else {
+                fingerprint = json!(pem_fingerprint(&plan.cert)?);
+            }
+        }
+    }
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -457,19 +512,10 @@ pub fn create_invite(config: &Config, client: &str) -> Result<Value, Box<dyn std
     if changed == 0 {
         return Err("an invite for this client was already used".into());
     }
-    let certificate = match (&config.tls_cert, &config.tls_key) {
-        (Some(cert), _) => Some(cert.clone()),
-        _ => Some(config.data_dir.join("dev-cert.pem")).filter(|p| p.exists()),
-    };
     let mut out =
-        json!({"client_id":client,"pairing_token":token,"certificate_sha256":Value::Null});
-    match certificate {
-        Some(path) => out["certificate_sha256"] = json!(pem_fingerprint(&path)?),
-        None => {
-            out["certificate_note"] = json!(
-                "no certificate exists yet; the server creates one at first start and prints its fingerprint"
-            )
-        }
+        json!({"client_id":client,"pairing_token":token,"certificate_sha256":fingerprint});
+    if let Some(note) = note {
+        out["certificate_note"] = json!(note);
     }
     Ok(out)
 }
@@ -991,37 +1037,25 @@ impl Host {
         }
         Ok(())
     }
-    fn dev_cert_names_state(&self) -> (PathBuf, String) {
-        (
-            self.inner.config.data_dir.join("dev-cert-names.txt"),
-            dev_cert_name_list(&self.inner.config.dev_cert_names).join("\n"),
-        )
-    }
     fn tls_files(&self) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
-        let (cert, key) = match (&self.inner.config.tls_cert, &self.inner.config.tls_key) {
-            (Some(c), Some(k)) => (c.clone(), k.clone()),
-            (None, None) => {
-                let cert = self.inner.config.data_dir.join("dev-cert.pem");
-                let key = self.inner.config.data_dir.join("dev-key.pem");
-                let (names_file, wanted) = self.dev_cert_names_state();
-                // A certificate made before names were recorded had the two defaults.
-                let existing = fs::read_to_string(&names_file)
-                    .unwrap_or_else(|_| "localhost\n127.0.0.1".into());
-                if !cert.exists() || !key.exists() || existing != wanted {
-                    let generated = dev_certificate(&self.inner.config.dev_cert_names)?;
-                    atomic_file(&key, generated.key_pair.serialize_pem().as_bytes())?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
-                    }
-                    atomic_file(&cert, generated.cert.pem().as_bytes())?;
-                    atomic_file(&names_file, wanted.as_bytes())?;
-                }
-                (cert, key)
+        let plan = CertPlan::of(&self.inner.config)?;
+        let (cert, key) = (plan.cert.clone(), plan.key.clone());
+        if let Some((names_file, wanted, recorded)) = &plan.dev
+            && (!cert.exists() || !key.exists() || recorded != wanted)
+        {
+            if cert.exists() {
+                eprintln!("dev certificate regenerated; previously pinned phones must pair again");
             }
-            _ => return Err("tls_cert and tls_key must be configured together".into()),
-        };
+            let generated = dev_certificate(&self.inner.config.dev_cert_names)?;
+            atomic_file(&key, generated.key_pair.serialize_pem().as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+            }
+            atomic_file(&cert, generated.cert.pem().as_bytes())?;
+            atomic_file(names_file, wanted.as_bytes())?;
+        }
         let pem = fs::read(&cert)?;
         let der = rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_slice()))
             .next()

@@ -1426,3 +1426,71 @@ fn dev_cert_names_are_added_and_a_change_regenerates() {
     let invite = create_invite(&named, "phone-4").unwrap();
     assert_eq!(invite["certificate_sha256"], digest(der));
 }
+
+#[test]
+fn invite_certificate_follows_what_serve_will_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = Host::open(config(&data)).unwrap();
+    host.tls_files().unwrap();
+    let pem = fs::read(data.join("dev-cert.pem")).unwrap();
+    drop(host);
+    // Names changed, serve not restarted: the old fingerprint must not be handed out.
+    let changed = config_with(&data, json!({"dev_cert_names":["10.0.0.7"]}));
+    let invite = create_invite(&changed, "phone-5").unwrap();
+    assert_eq!(invite["certificate_sha256"], Value::Null);
+    assert!(
+        invite["certificate_note"]
+            .as_str()
+            .unwrap()
+            .contains("restart serve")
+    );
+    // Re-running is safe: the unused invite is replaced.
+    let again = create_invite(&changed, "phone-5").unwrap();
+    assert_ne!(again["pairing_token"], invite["pairing_token"]);
+    // Reordering the same set keeps the certificate.
+    let host = Host::open(config_with(
+        &data,
+        json!({"dev_cert_names":["b.local","a.local"]}),
+    ))
+    .unwrap();
+    host.tls_files().unwrap();
+    let first = fs::read(data.join("dev-cert.pem")).unwrap();
+    assert_ne!(first, pem);
+    drop(host);
+    let host = Host::open(config_with(
+        &data,
+        json!({"dev_cert_names":["a.local","b.local","a.local"]}),
+    ))
+    .unwrap();
+    host.tls_files().unwrap();
+    assert_eq!(fs::read(data.join("dev-cert.pem")).unwrap(), first);
+    drop(host);
+    // A half-configured pair is refused as serve refuses it, and a bad
+    // certificate path leaves an earlier invite alone.
+    let half = config_with(&data, json!({"tls_cert":data.join("nope.pem")}));
+    assert!(create_invite(&half, "phone-5").is_err());
+    let both = config_with(
+        &data,
+        json!({"tls_cert":data.join("nope.pem"),"tls_key":data.join("nope.key")}),
+    );
+    let before: String = {
+        let db = Connection::open(data.join("ledger.sqlite3")).unwrap();
+        db.query_row(
+            "SELECT token_sha256 FROM invites WHERE client='phone-5'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(create_invite(&both, "phone-5").is_err());
+    let db = Connection::open(data.join("ledger.sqlite3")).unwrap();
+    let after: String = db
+        .query_row(
+            "SELECT token_sha256 FROM invites WHERE client='phone-5'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(before, after);
+}
