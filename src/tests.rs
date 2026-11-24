@@ -40,6 +40,9 @@ if mode in ('missing','mismatch','output'):
  data=b'hello';h=hashlib.sha256(data).hexdigest();ref={'schema_id':'whisperbook.text_bytes','schema_version':1,'sha256':h,'media_type':'text/plain','byte_length':len(data)};outputs=[ref]
  if mode!='missing':
   p=pathlib.Path(sys.argv[sys.argv.index('--store')+1])/'objects'/h;p.write_bytes(b'wrong' if mode=='mismatch' else data)
+if mode=='json_out':
+ p=r['payload'];data=json.dumps({'schema_id':'whisperbook.cast_candidates','schema_version':p['body_version'],'candidates':[]},sort_keys=True,separators=(',',':')).encode();h=hashlib.sha256(data).hexdigest();outputs=[{'schema_id':'whisperbook.cast_candidates','schema_version':p['ref_version'],'sha256':h,'media_type':'application/json','byte_length':len(data)}]
+ (pathlib.Path(sys.argv[sys.argv.index('--store')+1])/'objects'/h).write_bytes(data)
 result={'input_dependencies':r['input_artifacts'],'output_refs':outputs,'coverage':{'status':'complete'},'implementation_provenance':{'adapter_id':'test','adapter_version':'0.1.0','execution_profile':r['execution_profile'],'diagnostic':True},'quality_observations':[]}
 print(json.dumps({'execution_id':v['execution_id'],'attempt_id':v['attempt_id'],'sequence':sequence,'type':'completed','result':result}),flush=True)
 "#).unwrap();
@@ -1622,4 +1625,157 @@ async fn listed_version_result_may_name_the_installed_version() {
         .publish(&claim, std::path::Path::new("unused"), event)
         .unwrap_err();
     assert_eq!(e.code, "integrity_failure");
+}
+/// Uploads `bytes` to alice's book-a under the given schema headers.
+async fn put_as(
+    host: &Host,
+    bytes: &[u8],
+    schema: &str,
+    version: Option<&str>,
+    media: &str,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/artifacts/{}?book_id=book-a", digest(bytes)))
+        .header("authorization", format!("Bearer {ALICE}"))
+        .header("x-artifact-schema-id", schema)
+        .header("x-artifact-media-type", media)
+        .header("x-artifact-byte-length", bytes.len().to_string());
+    if let Some(v) = version {
+        req = req.header("x-artifact-schema-version", v);
+    }
+    let response = host
+        .router()
+        .oneshot(req.body(Body::from(bytes.to_vec())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+/// A canonical JSON artifact whose envelope states `schema` at `version`.
+fn envelope(schema: &str, version: u32) -> Vec<u8> {
+    canonical(&json!({"schema_id":schema,"schema_version":version,"voices":[]})).unwrap()
+}
+/// Submits and runs one `json_out` job: the fixture writes a JSON output whose
+/// bytes say `body_version` and whose reference says `ref_version`.
+async fn run_json_out(
+    host: &Host,
+    id: &str,
+    inputs: Value,
+    ref_version: u32,
+    body_version: u32,
+) -> Value {
+    let mut s = submission(id, "json_out");
+    s.request["payload"] =
+        json!({"mode":"json_out","ref_version":ref_version,"body_version":body_version});
+    s.request["input_artifacts"] = inputs;
+    host.submit_for(&client(host), s).unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    let (claim_id, fence) = (claim.id.clone(), claim.fence);
+    if let Err(e) = host.execute(claim).await {
+        host.fail_attempt(&claim_id, fence, portable_error(e.code), &e.message, false)
+            .unwrap();
+    }
+    current(host, id)["snapshot"].clone()
+}
+#[tokio::test]
+async fn schema_version_two_is_accepted_everywhere() {
+    let (_dir, host) = fixture();
+    // Uploaded at version 2.
+    let bytes = envelope("whisperbook.voice_library", 2);
+    let (status, body) = put_as(
+        &host,
+        &bytes,
+        "whisperbook.voice_library",
+        Some("2"),
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let input = body["artifact"].clone();
+    assert_eq!(input["schema_version"], 2);
+    // Used as an input and as a payload reference, and a version-2 output produced.
+    let mut s = submission("v2", "json_out");
+    s.request["payload"] =
+        json!({"mode":"json_out","ref_version":2,"body_version":2,"library":input});
+    s.request["input_artifacts"] = json!([input]);
+    host.submit_for(&client(&host), s).unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.execute(claim).await.unwrap();
+    let done = current(&host, "v2")["snapshot"].clone();
+    assert_eq!(done["state"], "completed", "{done}");
+    let output = done["result"]["output_refs"][0].clone();
+    assert_eq!(output["schema_version"], 2, "{done}");
+    // Both are granted and served.
+    for reference in [&input, &output] {
+        let (status, _) = call(
+            &host,
+            "GET",
+            &format!(
+                "/v1/artifacts/{}?book_id=book-a",
+                reference["sha256"].as_str().unwrap()
+            ),
+            Some(ALICE),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reference}");
+    }
+}
+#[tokio::test]
+async fn envelope_must_match_reference_version() {
+    let (_dir, host) = fixture();
+    // Uploads: the bytes say one version, the headers another.
+    for (header, stated) in [("2", 1), ("1", 2)] {
+        let bytes = envelope("whisperbook.voice_library", stated);
+        let (status, body) = put_as(
+            &host,
+            &bytes,
+            "whisperbook.voice_library",
+            Some(header),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "artifact_schema", "{body}");
+    }
+    // Outputs: the same mismatch fails the job.
+    for (id, ref_version, body_version) in [("lie-2", 2, 1), ("lie-1", 1, 2)] {
+        let done = run_json_out(&host, id, json!([]), ref_version, body_version).await;
+        assert_eq!(done["state"], "failed", "{done}");
+        assert_eq!(done["error"]["code"], "integrity_failure", "{done}");
+        assert_eq!(
+            done["error"]["message"], "JSON schema identity must match reference",
+            "{done}"
+        );
+    }
+}
+#[tokio::test]
+async fn schema_version_zero_is_refused() {
+    let (_dir, host) = fixture();
+    let bytes = envelope("whisperbook.voice_library", 0);
+    for version in [Some("0"), Some("-1"), Some("1.5"), Some(""), None] {
+        let (status, body) = put_as(
+            &host,
+            &bytes,
+            "whisperbook.voice_library",
+            version,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{version:?}: {body}");
+    }
+    // As a request input.
+    let zero = json!({"schema_id":"whisperbook.voice_library","schema_version":0,"sha256":digest(&bytes),"media_type":"application/json","byte_length":bytes.len()});
+    let mut s = submission("zero-in", "ok");
+    s.request["input_artifacts"] = json!([zero]);
+    assert_eq!(
+        host.submit_for(&client(&host), s).unwrap_err().code,
+        "invalid_artifact_ref"
+    );
+    // As an output.
+    let done = run_json_out(&host, "zero-out", json!([]), 0, 0).await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["error"]["code"], "integrity_failure", "{done}");
 }

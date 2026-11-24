@@ -1,6 +1,6 @@
 # Whisperbook Companion
 
-Private HTTPS job host for independently released Whisperbook processor CLIs. Version 0.2.3. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
+Private HTTPS job host for independently released Whisperbook processor CLIs. Version 0.2.4. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
 
 ## Run
 
@@ -62,7 +62,7 @@ For isolated automated tests only, `serve --config config.local.json --http-loop
 Every endpoint except the one-time pairing exchange requires `Authorization: Bearer TOKEN`. An authenticated client can read only its own executions and its grants for explicitly permitted books. Hash knowledge does not grant access. There is no global-store listing or automatic synchronization.
 
 - `GET /v1/capabilities`: host protocol/version/limits, configured operations, and processor capability documents.
-- `PUT /v1/artifacts/SHA256?book_id=BOOK`: exact raw body bytes plus headers `x-artifact-schema-id`, `x-artifact-schema-version`, `x-artifact-media-type`, `x-artifact-byte-length`. SHA-256, length, metadata, and canonical JSON envelope identity are checked before granting access. Returns `{"artifact":ArtifactRef}`. Repeating identical bytes/reference is idempotent.
+- `PUT /v1/artifacts/SHA256?book_id=BOOK`: exact raw body bytes plus headers `x-artifact-schema-id`, `x-artifact-schema-version`, `x-artifact-media-type`, `x-artifact-byte-length`. SHA-256, length, metadata, and canonical JSON envelope identity are checked before granting access. A reference's `schema_version` (header or JSON) may be any integer from 1 up, since Companion does not interpret schemas; 0, negative, non-integer or missing versions are refused. A JSON artifact's envelope `schema_id`/`schema_version` must equal its reference exactly, for uploads and processor outputs alike (no version substitution). Returns `{"artifact":ArtifactRef}`. Repeating identical bytes/reference is idempotent.
 - Past `max_bytes_per_client` of stored bytes, an upload to a client-created book returns 409 `quota_exceeded`; configured `book_ids` are not counted.
 - `GET /v1/artifacts/SHA256?book_id=BOOK`: verifies stored bytes before returning them; supports a single RFC byte range (`bytes=start-end`, `bytes=start-`, or `bytes=-count`). Invalid/unsatisfiable ranges return 416. Unauthorized hash probes reveal no existence information. ETag is the quoted content digest.
 - `POST /v1/executions`: `{"execution_id":"capture-1","book_id":"my-book","request":Request}`. Rejects duplicate JSON keys and unsafe integers before computing SHA-256 of RFC 8785 request bytes. A repeated owner/book/ID/request returns the existing execution; a changed request returns 409. The complete tuple for each payload/model/transitive artifact reference must be in `request.input_artifacts` and already granted to this client/book.
@@ -131,4 +131,4 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Tests exercise simultaneous duplicate submits, immutable request conflicts, cancel/complete races, stale fences, missing/corrupt output rejection, partial NDJSON lines across supervisor ticks, bearer/book/execution scopes, upload digest/length verification, range bounds, cursor expiry, bounded workers, queued restart recovery, explicit interrupted-worker retry, one-time pairing persistence, exact adapter-version matching, listed adapter versions, one reused store per library worker, and resident links kept between jobs. Processor fixtures are synthetic protocol probes and make no narration-quality claim.
+Tests exercise simultaneous duplicate submits, immutable request conflicts, cancel/complete races, stale fences, missing/corrupt output rejection, partial NDJSON lines across supervisor ticks, bearer/book/execution scopes, upload digest/length verification, range bounds, cursor expiry, bounded workers, queued restart recovery, explicit interrupted-worker retry, one-time pairing persistence, exact adapter-version matching, listed adapter versions, one reused store per library worker, resident links kept between jobs, and references at schema version 2 and above. Processor fixtures are synthetic protocol probes and make no narration-quality claim.

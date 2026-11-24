@@ -178,7 +178,8 @@ impl ArtifactRef {
                     && s.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             })
-            || self.schema_version != 1
+            // Any integer version from 1 up: Companion does not interpret schemas.
+            || self.schema_version == 0
             || self.media_type.is_empty()
             || !valid_hash(&self.sha256)
         {
