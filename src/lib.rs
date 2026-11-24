@@ -262,6 +262,16 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
         message: e.to_string(),
     }
 }
+/// A failure of the host itself (its disk, its links, its processes) on the job
+/// path: the attempt fails `unavailable`, retryable, never `integrity_failure`,
+/// which is kept for what the processor causes.
+fn host_io(what: &str, e: impl std::fmt::Display) -> ApiError {
+    ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "unavailable",
+        message: format!("{what}: {e}"),
+    }
+}
 fn forbidden() -> ApiError {
     ApiError {
         status: StatusCode::FORBIDDEN,
@@ -546,21 +556,12 @@ pub fn create_invite(config: &Config, client: &str) -> Result<Value, Box<dyn std
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
-/// Length and SHA-256 of a file, streamed through a fixed-size buffer.
+/// Length and SHA-256 of a file, streamed through a 1 MiB buffer
+/// (`io::copy` retries interrupted reads).
 fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, String)> {
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
+    let mut file = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut length = 0u64;
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        length += n as u64;
-    }
+    let length = std::io::copy(&mut file, &mut hasher)?;
     Ok((length, hex::encode(hasher.finalize())))
 }
 /// The device of `path`, or of its nearest existing ancestor.
@@ -611,7 +612,8 @@ fn nearest_device(path: &std::path::Path) -> std::io::Result<u64> {
 fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApiError> {
     match link_strict(from, to) {
         Err(e) if matches!(e.code, "link_crosses_devices") => {
-            atomic_file(to, &fs::read(from).map_err(internal)?)
+            let bytes = fs::read(from).map_err(|e| host_io("Could not read an input", e))?;
+            atomic_file(to, &bytes).map_err(|e| host_io("Could not copy an input", e.message))
         }
         other => other,
     }
@@ -621,7 +623,9 @@ fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApiE
 /// link, which reports `link_crosses_devices` so ordinary inputs can copy.
 fn link_strict(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApiError> {
     match fs::remove_file(to) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(internal(e)),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(host_io("Could not replace a stale link", e));
+        }
         _ => {}
     }
     fs::hard_link(from, to).map_err(|e| {
@@ -2448,19 +2452,7 @@ impl Host {
             handles.push(tokio::spawn(async move {
                 loop {
                     match host.claim_next() {
-                        Ok(Some(claim)) => {
-                            let id = claim.id.clone();
-                            let fence = claim.fence;
-                            if let Err(error) = host.execute(claim).await {
-                                let _ = host.fail_attempt(
-                                    &id,
-                                    fence,
-                                    portable_error(error.code),
-                                    &error.message,
-                                    error.code == "unavailable",
-                                );
-                            }
-                        }
+                        Ok(Some(claim)) => host.run_claim(claim).await,
                         Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
                         Err(e) => {
                             eprintln!("worker ledger error: {e}");
@@ -2471,6 +2463,15 @@ impl Host {
             }));
         }
         handles
+    }
+    /// Runs one claimed attempt; an error fails it with its portable code.
+    async fn run_claim(&self, claim: Claim) {
+        let id = claim.id.clone();
+        let fence = claim.fence;
+        if let Err(error) = self.execute(claim).await {
+            let code = portable_error(error.code);
+            let _ = self.fail_attempt(&id, fence, code, &error.message, code == "unavailable");
+        }
     }
     fn claim_next(&self) -> Result<Option<Claim>, ApiError> {
         let mut db = self.inner.db.lock().unwrap();
@@ -2636,7 +2637,8 @@ impl Host {
             digest(claim.id.as_bytes()),
             claim.fence
         ));
-        fs::create_dir_all(store.join("objects")).map_err(internal)?;
+        fs::create_dir_all(store.join("objects"))
+            .map_err(|e| host_io("Could not make the attempt store", e))?;
         self.link_inputs(&module, &claim, &store)?;
         let mut events = AttemptEvents {
             claim: &claim,
@@ -2760,7 +2762,7 @@ impl Host {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(internal)?;
+            .map_err(|e| host_io("Could not start the processor", e))?;
         let mut stdin = child.stdin.take().unwrap();
         let input = canonical(invocation)?;
         tokio::spawn(async move {
@@ -2804,7 +2806,7 @@ impl Host {
                                 return Ok(line.len());
                             }
                         }
-                        Err(e) => return Err(internal(e)),
+                        Err(e) => return Err(host_io("Could not read the processor's output", e)),
                     }
                 }
             };
@@ -2826,7 +2828,7 @@ impl Host {
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .map_err(|_| bad("unavailable", "Processor did not exit after closing stdout"))?
-            .map_err(internal)?;
+            .map_err(|e| host_io("Could not wait for the processor", e))?;
         if !status.success()
             && events
                 .terminal
@@ -2969,7 +2971,9 @@ impl Host {
             validate_result(&event["result"], &claim.request, &granted, installed)?;
             // Resident model assets are server-held; no output may publish one.
             let outputs: Vec<ArtifactRef> =
-                serde_json::from_value(event["result"]["output_refs"].clone()).map_err(internal)?;
+                serde_json::from_value(event["result"]["output_refs"].clone()).map_err(|_| {
+                    bad("integrity_failure", "Result output_refs must be references")
+                })?;
             if outputs
                 .iter()
                 .any(|o| module_assets.iter().any(|a| a.sha256 == o.sha256))
@@ -3071,7 +3075,8 @@ impl Host {
                 "Output must be a bounded regular file",
             ));
         }
-        let bytes = fs::read(&path).map_err(internal)?;
+        let bytes = fs::read(&path)
+            .map_err(|_| bad("integrity_failure", "Processor output is unreadable"))?;
         if bytes.len() as u64 != reference.byte_length || digest(&bytes) != reference.sha256 {
             return Err(bad(
                 "integrity_failure",
@@ -3080,7 +3085,8 @@ impl Host {
         }
         validate_json_artifact(reference, &bytes)?;
         if reference.media_type == "application/json" || reference.media_type.ends_with("+json") {
-            let value: Value = serde_json::from_slice(&bytes).map_err(internal)?;
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| bad("integrity_failure", "Processor output is not JSON"))?;
             let mut refs = vec![];
             collect_refs(&value, &mut refs)?;
             for nested in refs {
@@ -3105,7 +3111,8 @@ impl Host {
             }
             self.validate_stored(reference)?;
         } else {
-            atomic_object(&self.object_path(&reference.sha256), &bytes)?;
+            atomic_object(&self.object_path(&reference.sha256), &bytes)
+                .map_err(|e| host_io("Could not store an output", e.message))?;
             context
                 .db
                 .execute(
@@ -3368,11 +3375,16 @@ fn validate_result(
     Ok(())
 }
 
+/// The portable error of a failed attempt. A host failure (`internal`: its
+/// ledger, its disk; or a host object it cannot read) is `unavailable` and
+/// retryable; every failure the processor causes is classified where it is
+/// found, and any other host code is `integrity_failure`.
 fn portable_error(code: &str) -> &str {
     match code {
         "unsupported" | "invalid_input" | "conflict" | "resource_exhausted" | "unavailable"
         | "integrity_failure" | "cancelled" => code,
         "stale_fence" => "conflict",
+        "internal" | "artifact_unavailable" => "unavailable",
         _ => "integrity_failure",
     }
 }

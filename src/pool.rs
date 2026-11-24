@@ -15,7 +15,7 @@
 //! its wall limit or is killed for a cancelled attempt is dropped; the next job
 //! on its seat waits for it to exit, empties the store completely, links in
 //! fresh and starts a new worker.
-use crate::{ApiError, Module, bad, internal, wall_limit_exceeded};
+use crate::{ApiError, Module, bad, host_io, internal, wall_limit_exceeded};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -297,10 +297,11 @@ impl WorkerPool {
         }
         let profiles = self.module_store.join("profiles");
         if profiles.is_dir() {
-            fs::create_dir_all(store.join("profiles")).map_err(internal)?;
-            for entry in fs::read_dir(&profiles).map_err(internal)? {
-                let entry = entry.map_err(internal)?;
-                if entry.file_type().map_err(internal)?.is_file() {
+            let io = |e| host_io("Could not link the module's profiles", e);
+            fs::create_dir_all(store.join("profiles")).map_err(io)?;
+            for entry in fs::read_dir(&profiles).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                if entry.file_type().map_err(io)?.is_file() {
                     keep_or_link(
                         &entry.path(),
                         &store.join("profiles").join(entry.file_name()),
@@ -349,9 +350,10 @@ impl Held<'_> {
             seat.last = None;
         }
         if !warm || pool.prune(&seat.store).is_err() {
-            empty_store(&seat.store).map_err(internal)?;
+            empty_store(&seat.store).map_err(|e| host_io("Could not empty the worker store", e))?;
         }
-        fs::create_dir_all(seat.store.join("objects")).map_err(internal)?;
+        fs::create_dir_all(seat.store.join("objects"))
+            .map_err(|e| host_io("Could not make the worker store", e))?;
         pool.link_kept(&seat.store)?;
         Ok(seat.store.clone())
     }

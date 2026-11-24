@@ -957,3 +957,29 @@ fn command_only_config_opens_with_a_new_relative_data_dir() {
     opened.expect("a command-only config with a relative data_dir was refused");
     assert!(dir.path().join("data").is_dir());
 }
+
+// ---- host-side I/O failures are retryable ----
+
+#[tokio::test]
+async fn seat_preparation_failure_is_retryable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let host = open(library_config(dir.path())).unwrap();
+    let workers = host.start_workers();
+    let attempts = dir.path().join("data/attempts");
+    // The seat's store cannot be made.
+    std::fs::set_permissions(&attempts, std::fs::Permissions::from_mode(0o500)).unwrap();
+    submit(&host, "blocked", "ok").await;
+    let failed = settled(&host, "blocked", Duration::from_secs(20)).await;
+    std::fs::set_permissions(&attempts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["error"]["code"], "unavailable", "{failed}");
+    assert_eq!(failed["error"]["retryable"], true, "{failed}");
+    let revision = snapshot(&host, "blocked").await["revision"].clone();
+    let body = json!({"command_id":"again","expected_revision":revision,"action":"retry"});
+    let (status, value) = call(&host, "POST", "/v1/executions/blocked/control", body).await;
+    assert_eq!(status, 200, "{value}");
+    let done = settled(&host, "blocked", Duration::from_secs(20)).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    stop(workers);
+}

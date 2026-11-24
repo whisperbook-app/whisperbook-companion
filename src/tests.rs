@@ -1847,3 +1847,89 @@ async fn legacy_grants_gain_an_origin_without_loss() {
     )
     .unwrap();
 }
+// ---- host-side I/O failures are retryable ----
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+fn assert_retryable(snapshot: &Value) {
+    assert_eq!(snapshot["state"], "failed", "{snapshot}");
+    assert_eq!(snapshot["error"]["code"], "unavailable", "{snapshot}");
+    assert_eq!(snapshot["error"]["retryable"], true, "{snapshot}");
+}
+/// Retries alice's `id` by CAS, runs its next attempt and returns its snapshot.
+async fn retry_and_run(host: &Host, id: &str) -> Value {
+    let revision = current(host, id)["revision"].as_u64().unwrap();
+    host.control_for(
+        &client(host),
+        id,
+        ControlRequest {
+            command_id: format!("retry-{revision}"),
+            expected_revision: revision,
+            action: "retry".into(),
+        },
+    )
+    .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.run_claim(claim).await;
+    current(host, id)["snapshot"].clone()
+}
+#[tokio::test]
+async fn staging_failures_are_retryable() {
+    let (_dir, host) = fixture();
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"an input").await,
+        StatusCode::OK
+    );
+    let sha = digest(b"an input");
+    let input = json!({"schema_id":"whisperbook.text_bytes","schema_version":1,"sha256":sha,"media_type":"text/plain","byte_length":8});
+    for (id, plant_file) in [("mkdir", true), ("unlink", false)] {
+        let mut s = submission(id, "output");
+        s.request["input_artifacts"] = json!([input]);
+        host.submit_for(&client(&host), s).unwrap();
+        let claim = host.claim_next().unwrap().unwrap();
+        let store = host.inner.config.data_dir.join("attempts").join(format!(
+            "{}-{}",
+            digest(claim.id.as_bytes()),
+            claim.fence
+        ));
+        if plant_file {
+            // The attempt store cannot be made: a file holds its path.
+            fs::write(&store, b"in the way").unwrap();
+        } else {
+            // The link target cannot be unlinked: a directory holds its path.
+            fs::create_dir_all(store.join("objects").join(&sha).join("in-the-way")).unwrap();
+        }
+        host.run_claim(claim).await;
+        assert_retryable(&current(&host, id)["snapshot"]);
+        let done = retry_and_run(&host, id).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+}
+#[tokio::test]
+async fn import_failures_are_retryable() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("import", "output"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    // The host store cannot take the output (as on a full disk).
+    let objects = host.inner.config.data_dir.join("objects");
+    set_mode(&objects, 0o500);
+    host.run_claim(claim).await;
+    set_mode(&objects, 0o700);
+    assert_retryable(&current(&host, "import")["snapshot"]);
+    let done = retry_and_run(&host, "import").await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert!(host.object_path(&digest(b"hello")).exists());
+}
+#[test]
+fn hash_file_streams_past_its_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big");
+    let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        hash_file(&path).unwrap(),
+        (bytes.len() as u64, digest(&bytes))
+    );
+}
