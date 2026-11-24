@@ -3110,20 +3110,23 @@ impl Host {
         if !context.seen.insert(reference.clone()) {
             return Ok(());
         }
-        let shares_resident_bytes = context
+        let server_held = context
             .module_assets
             .iter()
             .any(|a| a.sha256 == reference.sha256);
-        if shares_resident_bytes && !context.module_assets.contains(reference) {
-            // Resident bytes under another tuple must never reach the host store.
+        if server_held {
+            if context.resident.contains(reference) {
+                // Named exactly in the request's `model_assets`: it lives in the
+                // module's store, never in the host store.
+                return Ok(());
+            }
+            // Every model file of the module is linked into every worker store,
+            // so one the request did not name (or its bytes under another
+            // tuple) would otherwise be read from there, imported and granted.
             return Err(bad(
                 "integrity_failure",
-                "Reference reuses a server-held model asset's bytes under another tuple",
+                "Reference names a server-held model file the request did not name in model_assets",
             ));
-        }
-        if context.resident.contains(reference) {
-            // Server-held: lives in the module's store, never in the host store.
-            return Ok(());
         }
         if context.granted.contains(reference) {
             return self.validate_grant(

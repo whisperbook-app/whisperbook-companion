@@ -2051,3 +2051,85 @@ async fn revoke_cancels_an_unused_invite() {
     // A new invite pairs it again.
     assert_eq!(pair_invite(&host, "phone").await.0, StatusCode::OK);
 }
+// ---- import-side guard on server-held model files ----
+/// A host whose library module "lib" keeps each of `models` resident.
+fn library_host(dir: &std::path::Path, models: &[&[u8]]) -> (Host, Vec<ArtifactRef>) {
+    let store = dir.join("store");
+    fs::create_dir_all(store.join("objects")).unwrap();
+    let refs: Vec<ArtifactRef> = models
+        .iter()
+        .map(|bytes| {
+            let model = ArtifactRef {
+                schema_id: "whisperbook.blob".into(),
+                schema_version: 1,
+                sha256: digest(bytes),
+                media_type: "application/octet-stream".into(),
+                byte_length: bytes.len() as u64,
+            };
+            let path = store.join("objects").join(&model.sha256);
+            fs::write(&path, bytes).unwrap();
+            set_mode(&path, 0o444);
+            model
+        })
+        .collect();
+    let library = dir.join("libfake.so");
+    fs::write(&library, b"").unwrap();
+    let module = json!({"adapter_id":"lib","binary":"/bin/sh","operations":["fake.run"],"kind":"library","library":library,"symbol_prefix":"wb_fake","store":store,"resident_assets":refs});
+    let config = config_with(&dir.join("data"), json!({ "modules": [module] }));
+    (Host::open(config).unwrap(), refs)
+}
+#[test]
+fn outputs_cannot_name_an_unrequested_server_held_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, models) = library_host(dir.path(), &[b"model one", b"model two"]);
+    let (named, other) = (&models[0], &models[1]);
+    // The job names only the first model.
+    let profile = json!({"profile_id":"default","adapter_id":"lib","adapter_version":"0.1.0","model_assets":[named],"settings":{}});
+    let request = json!({"operation_id":"fake.run","operation_version":1,"payload":{},"input_artifacts":[named],"required_features":[],"execution_profile":profile});
+    host.submit_for(
+        &client(&host),
+        SubmitRequest {
+            execution_id: "m1".into(),
+            book_id: "book-a".into(),
+            request,
+        },
+    )
+    .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    // Like a worker store, the seat holds a link to every model of the module.
+    let seat = dir.path().join("seat");
+    fs::create_dir_all(seat.join("objects")).unwrap();
+    for model in &models {
+        fs::hard_link(
+            dir.path().join("store/objects").join(&model.sha256),
+            seat.join("objects").join(&model.sha256),
+        )
+        .unwrap();
+    }
+    let event = |sequence: u64, artifact: &ArtifactRef| json!({"execution_id":"m1","attempt_id":"m1-attempt-1","sequence":sequence,"type":"artifact","artifact":artifact});
+    // The named model is skipped, as before: never imported or granted.
+    host.publish(&claim, &seat, event(0, named)).unwrap();
+    // The other is refused, referenced directly ...
+    let e = host.publish(&claim, &seat, event(1, other)).unwrap_err();
+    assert_eq!(e.code, "integrity_failure", "{e}");
+    // ... or nested in a JSON output.
+    let index =
+        canonical(&json!({"schema_id":"whisperbook.model_index","schema_version":1,"model":other}))
+            .unwrap();
+    let index_ref = ArtifactRef {
+        schema_id: "whisperbook.model_index".into(),
+        schema_version: 1,
+        sha256: digest(&index),
+        media_type: "application/json".into(),
+        byte_length: index.len() as u64,
+    };
+    fs::write(seat.join("objects").join(&index_ref.sha256), &index).unwrap();
+    let e = host
+        .publish(&claim, &seat, event(1, &index_ref))
+        .unwrap_err();
+    assert_eq!(e.code, "integrity_failure", "{e}");
+    assert!(!host.object_path(&other.sha256).exists());
+    assert!(!host.object_path(&named.sha256).exists());
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM grants"), 0);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM artifacts"), 0);
+}
