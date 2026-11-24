@@ -23,6 +23,14 @@ enum Command {
         #[arg(long)]
         client: String,
     },
+    /// Revoke a paired phone: drop its token and delete the books it created;
+    /// works while `serve` runs.
+    Revoke {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        #[arg(long)]
+        client: String,
+    },
     /// Serve a processor's C library over stdin/stdout, loaded once.
     Worker {
         #[arg(long)]
@@ -48,6 +56,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "{}",
                 serde_json::to_string(&whisperbook_companion::create_invite(&config, &client)?)?
+            );
+        }
+        Command::Revoke { config, client } => {
+            let config: Config = serde_json::from_slice(&std::fs::read(config)?)?;
+            println!(
+                "{}",
+                serde_json::to_string(&whisperbook_companion::revoke_client(&config, &client)?)?
             );
         }
         Command::Worker { library, prefix } => {

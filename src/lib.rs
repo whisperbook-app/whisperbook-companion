@@ -475,6 +475,8 @@ fn pem_fingerprint(path: &std::path::Path) -> Result<String, Box<dyn std::error:
     Ok(digest(der.as_ref()))
 }
 /// Create a one-time invite for `client` in a running (or stopped) host's ledger.
+/// For a client that is already paired, pairing with the invite replaces its
+/// bearer token and keeps its books, grants and executions.
 ///
 /// Opens the ledger directly, without `Host::open`, so it works while `serve`
 /// holds the data-directory lock. Only `sha256(token)` is stored.
@@ -522,36 +524,108 @@ pub fn create_invite(config: &Config, client: &str) -> Result<Value, Box<dyn std
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let paired = db
-        .query_row(
-            "SELECT 1 FROM paired_clients WHERE client=?",
-            [client],
-            |_| Ok(()),
-        )
-        .optional();
-    if matches!(paired, Ok(Some(()))) {
-        return Err("client is already paired".into());
-    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    // An unused invite is replaced by a new one; a used one is not reissued.
-    let changed = db.execute(
+    // A client has at most one invite: a new one replaces it, used or not.
+    db.execute(
         "INSERT INTO invites(token_sha256,client,created,consumed) VALUES(?,?,?,NULL)
-         ON CONFLICT(client) DO UPDATE SET token_sha256=excluded.token_sha256, created=excluded.created
-         WHERE invites.consumed IS NULL",
+         ON CONFLICT(client) DO UPDATE SET token_sha256=excluded.token_sha256, created=excluded.created, consumed=NULL",
         params![digest(token.as_bytes()), client, now],
     )?;
-    if changed == 0 {
-        return Err("an invite for this client was already used".into());
-    }
     let mut out =
         json!({"client_id":client,"pairing_token":token,"certificate_sha256":fingerprint});
     if let Some(note) = note {
         out["certificate_note"] = json!(note);
     }
     Ok(out)
+}
+/// Revoke a paired client in a running (or stopped) host's ledger: drop its
+/// bearer token (every request is 401 from then on) and any unused invite, and
+/// begin deleting every book it created, as `DELETE /v1/books` does (queued
+/// jobs are cancelled; the host's sweep removes the data once no job of the
+/// book runs). Idempotent. Opens the ledger directly, as `create_invite` does.
+pub fn revoke_client(config: &Config, client: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    if !valid_client_id(client) {
+        return Err("client must be 1..64 characters from [A-Za-z0-9._-]".into());
+    }
+    if config.clients.iter().any(|c| c.client_id == client) {
+        return Err(
+            "client is configured; remove it from the configuration file to revoke it".into(),
+        );
+    }
+    let ledger = config.data_dir.join("ledger.sqlite3");
+    if !ledger.is_file() {
+        return Err(format!("no ledger at {}", ledger.display()).into());
+    }
+    let mut db = Connection::open(&ledger)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let token_dropped = tx.execute("DELETE FROM paired_clients WHERE client=?", [client])? > 0;
+    let invite_cancelled = tx.execute(
+        "DELETE FROM invites WHERE client=? AND consumed IS NULL",
+        [client],
+    )? > 0;
+    tx.execute("DELETE FROM invites WHERE client=?", [client])?;
+    let books = {
+        let mut stmt = tx.prepare("SELECT book FROM client_books WHERE client=?")?;
+        stmt.query_map([client], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for book in &books {
+        begin_deleting(&tx, client, book, config.retained_events)?;
+    }
+    tx.commit()?;
+    Ok(json!({
+        "client_id": client,
+        "token_dropped": token_dropped,
+        "invite_cancelled": invite_cancelled,
+        "books_deleting": books.len(),
+    }))
+}
+/// Marks a client's created book `deleting` and cancels its queued jobs with a
+/// terminal event. Running jobs finish; the sweep then removes the book's data.
+fn begin_deleting(
+    db: &Connection,
+    client: &str,
+    book: &str,
+    retained: usize,
+) -> Result<(), ApiError> {
+    db.execute(
+        "UPDATE client_books SET state='deleting' WHERE client=? AND book=?",
+        params![client, book],
+    )
+    .map_err(internal)?;
+    let error = json!({"code":"cancelled","message":"The book is being deleted","retryable":false});
+    let queued = {
+        let mut stmt = db
+            .prepare(
+                "SELECT id,attempt FROM executions WHERE client=? AND book=? AND status='queued'",
+            )
+            .map_err(internal)?;
+        stmt.query_map(params![client, book], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+        })
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?
+    };
+    for (id, attempt) in queued {
+        let public = public_id(client, &id).to_string();
+        db.execute(
+            "UPDATE executions SET status='cancelled',revision=revision+1,fence=fence+1,lease=0,error=? WHERE id=?",
+            params![error.to_string(), id],
+        )
+        .map_err(internal)?;
+        append_event(
+            db,
+            &id,
+            json!({"execution_id":public,"attempt_id":format!("{public}-attempt-{}",attempt.max(1)),"type":"cancelled","error":error}),
+            retained,
+        )?;
+    }
+    Ok(())
 }
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -1478,7 +1552,8 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
     );
     let mut db = host.inner.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
-    let books: Vec<String> = if invited {
+    // An invite for a client that is already paired rotates its token.
+    let (books, rotated): (Vec<String>, bool) = if invited {
         let used = tx
             .execute(
                 "UPDATE invites SET consumed=? WHERE token_sha256=? AND client=? AND consumed IS NULL",
@@ -1501,19 +1576,21 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
             .clients
             .iter()
             .any(|c| c.client_id == request.client_id)
-            || tx
-                .query_row(
-                    "SELECT 1 FROM paired_clients WHERE client=?",
-                    [&request.client_id],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(internal)?
-                .is_some()
         {
             return Err(conflict("client_exists", "Client ID already configured"));
         }
-        Vec::new()
+        let held: Option<String> = tx
+            .query_row(
+                "SELECT books FROM paired_clients WHERE client=?",
+                [&request.client_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        match held {
+            Some(books) => (serde_json::from_str(&books).map_err(internal)?, true),
+            None => (Vec::new(), false),
+        }
     } else {
         if tx
             .query_row(
@@ -1539,17 +1616,27 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
         {
             return Err(conflict("client_exists", "Client ID already configured"));
         }
-        host.inner.config.pairing_book_ids.clone()
+        (host.inner.config.pairing_book_ids.clone(), false)
     };
-    tx.execute(
-        "INSERT INTO paired_clients VALUES(?,?,?)",
-        params![
-            request.client_id,
-            token,
-            serde_json::to_string(&books).map_err(internal)?
-        ],
-    )
-    .map_err(internal)?;
+    if rotated {
+        // The old token stops working when this commits; the client keeps its
+        // books, grants and executions.
+        tx.execute(
+            "UPDATE paired_clients SET token=? WHERE client=?",
+            params![token, request.client_id],
+        )
+        .map_err(internal)?;
+    } else {
+        tx.execute(
+            "INSERT INTO paired_clients VALUES(?,?,?)",
+            params![
+                request.client_id,
+                token,
+                serde_json::to_string(&books).map_err(internal)?
+            ],
+        )
+        .map_err(internal)?;
+    }
     if !invited {
         tx.execute("INSERT INTO metadata VALUES('pairing_consumed','true')", [])
             .map_err(internal)?;
@@ -1643,38 +1730,12 @@ impl Host {
             if book_state(&tx, &client.client_id, book)?.is_none() {
                 return Ok(json!({"book_id":book,"state":"deleted"}));
             }
-            tx.execute(
-                "UPDATE client_books SET state='deleting' WHERE client=? AND book=?",
-                params![client.client_id, book],
-            )
-            .map_err(internal)?;
-            let error =
-                json!({"code":"cancelled","message":"The book is being deleted","retryable":false});
-            let queued = {
-                let mut stmt = tx
-                    .prepare("SELECT id,attempt FROM executions WHERE client=? AND book=? AND status='queued'")
-                    .map_err(internal)?;
-                stmt.query_map(params![client.client_id, book], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
-                })
-                .map_err(internal)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(internal)?
-            };
-            for (id, attempt) in queued {
-                let public = public_id(&client.client_id, &id).to_string();
-                tx.execute(
-                    "UPDATE executions SET status='cancelled',revision=revision+1,fence=fence+1,lease=0,error=? WHERE id=?",
-                    params![error.to_string(), id],
-                )
-                .map_err(internal)?;
-                append_event(
-                    &tx,
-                    &id,
-                    json!({"execution_id":public,"attempt_id":format!("{public}-attempt-{}",attempt.max(1)),"type":"cancelled","error":error}),
-                    self.inner.config.retained_events,
-                )?;
-            }
+            begin_deleting(
+                &tx,
+                &client.client_id,
+                book,
+                self.inner.config.retained_events,
+            )?;
             tx.commit().map_err(internal)?;
         }
         self.settle_deleting();
@@ -2445,6 +2506,7 @@ impl Host {
         tx.commit().map_err(internal)?;
         Ok(response)
     }
+    /// Starts the job workers and the periodic deletion sweep.
     pub fn start_workers(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let mut handles = vec![];
         for _ in 0..self.inner.config.workers {
@@ -2462,6 +2524,15 @@ impl Host {
                 }
             }));
         }
+        // Books marked deleting outside a request (`revoke`) are finished here.
+        let host = self.clone();
+        handles.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+            loop {
+                tick.tick().await;
+                host.settle_deleting();
+            }
+        }));
         handles
     }
     /// Runs one claimed attempt; an error fails it with its portable code.
@@ -2601,6 +2672,8 @@ enum Ran {
     LeaseLost,
 }
 const MAX_EVENT_LINE: usize = 1024 * 1024;
+/// How often a serving host finishes books whose deletion began elsewhere.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 /// The wall-clock limit on one processor run, for both module kinds.
 const WALL_LIMIT: Duration = Duration::from_secs(300);
 fn wall_limit_exceeded() -> ApiError {

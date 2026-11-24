@@ -1393,7 +1393,8 @@ async fn invite_for_other_client_id_is_refused() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(create_invite(&host.inner.config, "bad/id").is_err());
-    assert!(create_invite(&host.inner.config, "phone-3").is_err());
+    // A paired client may be invited again: that rotates its token.
+    assert!(create_invite(&host.inner.config, "phone-3").is_ok());
 }
 
 #[test]
@@ -1932,4 +1933,121 @@ fn hash_file_streams_past_its_buffer() {
         hash_file(&path).unwrap(),
         (bytes.len() as u64, digest(&bytes))
     );
+}
+// ---- re-pairing and revoking a phone ----
+/// Invites `client` in the running host's ledger and pairs with the invite.
+async fn pair_invite(host: &Host, client: &str) -> (StatusCode, Value) {
+    let invite = create_invite(&host.inner.config, client).unwrap();
+    let body = json!({"pairing_token":invite_token(&invite),"client_id":client});
+    call(host, "POST", "/v1/pair", None, body).await
+}
+#[tokio::test]
+async fn re_pairing_rotates_the_token_and_keeps_the_books() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open(config_with(&dir.path().join("data"), books_on())).unwrap();
+    let (status, first) = pair_invite(&host, "phone").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let old = first["token"].as_str().unwrap().to_string();
+    assert_eq!(create_book(&host, &old, "mine").await.0, StatusCode::OK);
+    assert_eq!(
+        put(&host, &old, "mine", b"kept bytes").await,
+        StatusCode::OK
+    );
+    let body = json!({"execution_id":"e1","book_id":"mine","request":request("ok")});
+    let (status, _) = call(&host, "POST", "/v1/executions", Some(&old), body).await;
+    assert_eq!(status, StatusCode::OK);
+    // A new invite for the paired phone, paired while the host serves.
+    let (status, second) = pair_invite(&host, "phone").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["client_id"], "phone");
+    let new = second["token"].as_str().unwrap();
+    assert_ne!(new, old);
+    // The old token stopped working; the new one keeps the books, grants and executions.
+    let (status, _) = call(&host, "GET", "/v1/capabilities", Some(&old), Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&host, "GET", "/v1/executions/e1", Some(new), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fetch(&host, new, "mine", b"kept bytes").await,
+        StatusCode::OK
+    );
+    assert_eq!(create_book(&host, new, "mine").await.1["state"], "active");
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM paired_clients WHERE client='phone'"
+        ),
+        1
+    );
+}
+#[tokio::test]
+async fn revoke_drops_the_token_and_deletes_the_books() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open(config_with(&dir.path().join("data"), books_on())).unwrap();
+    let (_, paired) = pair_invite(&host, "phone").await;
+    let token = paired["token"].as_str().unwrap().to_string();
+    assert_eq!(create_book(&host, &token, "mine").await.0, StatusCode::OK);
+    assert_eq!(
+        put(&host, &token, "mine", b"phone bytes").await,
+        StatusCode::OK
+    );
+    let body = json!({"execution_id":"queued","book_id":"mine","request":request("ok")});
+    let (status, _) = call(&host, "POST", "/v1/executions", Some(&token), body).await;
+    assert_eq!(status, StatusCode::OK);
+    // Revoked from outside while the host serves.
+    let revoked = revoke_client(&host.inner.config, "phone").unwrap();
+    assert_eq!(
+        revoked,
+        json!({"client_id":"phone","token_dropped":true,"invite_cancelled":false,"books_deleting":1})
+    );
+    let (status, _) = call(&host, "GET", "/v1/capabilities", Some(&token), Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM executions WHERE client='phone' AND status='cancelled'"
+        ),
+        1
+    );
+    // The running host's sweep then removes the book's data.
+    let object = host.object_path(&digest(b"phone bytes"));
+    assert!(object.exists());
+    let workers = host.start_workers();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while object.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the sweep did not remove the revoked client's book");
+    for worker in workers {
+        worker.abort();
+    }
+    for table in ["client_books", "executions", "grants", "paired_clients"] {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE client='phone'");
+        assert_eq!(count(&host, &sql), 0, "{table}");
+    }
+    // Idempotent.
+    assert_eq!(
+        revoke_client(&host.inner.config, "phone").unwrap(),
+        json!({"client_id":"phone","token_dropped":false,"invite_cancelled":false,"books_deleting":0})
+    );
+    // Configured clients and invalid IDs are refused.
+    assert!(revoke_client(&host.inner.config, "alice").is_err());
+    assert!(revoke_client(&host.inner.config, "bad/id").is_err());
+}
+#[tokio::test]
+async fn revoke_cancels_an_unused_invite() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open(config(&dir.path().join("data"))).unwrap();
+    let invite = create_invite(&host.inner.config, "phone").unwrap();
+    let revoked = revoke_client(&host.inner.config, "phone").unwrap();
+    assert_eq!(revoked["invite_cancelled"], true);
+    let body = json!({"pairing_token":invite_token(&invite),"client_id":"phone"});
+    assert_eq!(
+        call(&host, "POST", "/v1/pair", None, body).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // A new invite pairs it again.
+    assert_eq!(pair_invite(&host, "phone").await.0, StatusCode::OK);
 }
