@@ -68,6 +68,10 @@ pub struct Config {
     pub max_books_per_client: usize,
     #[serde(default = "default_max_client_bytes")]
     pub max_bytes_per_client: u64,
+    /// Extra DNS names and IP addresses for the self-signed development
+    /// certificate, so a phone can reach this host by its LAN name or address.
+    #[serde(default)]
+    pub dev_cert_names: Vec<String>,
 }
 fn default_max_books() -> usize {
     64
@@ -366,6 +370,108 @@ fn canonical(v: &Value) -> Result<Vec<u8>, ApiError> {
 fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     let value = strict_json::parse(bytes).map_err(|e| bad("invalid_input", e))?;
     serde_json::from_value(value).map_err(|e| bad("invalid_input", e.to_string()))
+}
+/// The certificate's names: the loopback defaults plus the configured ones, deduplicated.
+fn dev_cert_name_list(extra: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into()];
+    for name in extra {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+fn dev_certificate(extra: &[String]) -> Result<rcgen::CertifiedKey, Box<dyn std::error::Error>> {
+    let mut sans = Vec::new();
+    for name in dev_cert_name_list(extra) {
+        sans.push(match name.parse::<std::net::IpAddr>() {
+            Ok(ip) => rcgen::SanType::IpAddress(ip),
+            Err(_) => rcgen::SanType::DnsName(name.clone().try_into().map_err(|_| {
+                format!("dev_cert_names: {name:?} is not a DNS name or IP address")
+            })?),
+        });
+    }
+    let key_pair = rcgen::KeyPair::generate()?;
+    let mut params = rcgen::CertificateParams::default();
+    params.subject_alt_names = sans;
+    let cert = params.self_signed(&key_pair)?;
+    Ok(rcgen::CertifiedKey { cert, key_pair })
+}
+/// DER SHA-256 of the first certificate in a PEM file.
+fn pem_fingerprint(path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
+    let pem = fs::read(path)?;
+    let der = rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_slice()))
+        .next()
+        .ok_or("certificate PEM contains no certificate")??;
+    Ok(digest(der.as_ref()))
+}
+/// Create a one-time invite for `client` in a running (or stopped) host's ledger.
+///
+/// Opens the ledger directly, without `Host::open`, so it works while `serve`
+/// holds the data-directory lock. Only `sha256(token)` is stored.
+pub fn create_invite(config: &Config, client: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    if !valid_client_id(client) {
+        return Err("client must be 1..64 characters from [A-Za-z0-9._-]".into());
+    }
+    if config.clients.iter().any(|c| c.client_id == client) {
+        return Err("client is already configured".into());
+    }
+    fs::create_dir_all(&config.data_dir)?;
+    let db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            config.data_dir.join("ledger.sqlite3"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS invites (token_sha256 TEXT PRIMARY KEY, client TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, consumed INTEGER);")?;
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let paired = db
+        .query_row(
+            "SELECT 1 FROM paired_clients WHERE client=?",
+            [client],
+            |_| Ok(()),
+        )
+        .optional();
+    if matches!(paired, Ok(Some(()))) {
+        return Err("client is already paired".into());
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // An unused invite is replaced by a new one; a used one is not reissued.
+    let changed = db.execute(
+        "INSERT INTO invites(token_sha256,client,created,consumed) VALUES(?,?,?,NULL)
+         ON CONFLICT(client) DO UPDATE SET token_sha256=excluded.token_sha256, created=excluded.created
+         WHERE invites.consumed IS NULL",
+        params![digest(token.as_bytes()), client, now],
+    )?;
+    if changed == 0 {
+        return Err("an invite for this client was already used".into());
+    }
+    let certificate = match (&config.tls_cert, &config.tls_key) {
+        (Some(cert), _) => Some(cert.clone()),
+        _ => Some(config.data_dir.join("dev-cert.pem")).filter(|p| p.exists()),
+    };
+    let mut out =
+        json!({"client_id":client,"pairing_token":token,"certificate_sha256":Value::Null});
+    match certificate {
+        Some(path) => out["certificate_sha256"] = json!(pem_fingerprint(&path)?),
+        None => {
+            out["certificate_note"] = json!(
+                "no certificate exists yet; the server creates one at first start and prints its fingerprint"
+            )
+        }
+    }
+    Ok(out)
 }
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -669,7 +775,8 @@ impl Host {
         CREATE TABLE IF NOT EXISTS commands (execution TEXT, command_id TEXT, request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(execution,command_id));
         CREATE TABLE IF NOT EXISTS paired_clients (client TEXT PRIMARY KEY, token TEXT UNIQUE, books TEXT);
         CREATE TABLE IF NOT EXISTS client_books (client TEXT, book TEXT, state TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(client,book));
-        CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);")?;
+        CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS invites (token_sha256 TEXT PRIMARY KEY, client TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, consumed INTEGER);")?;
         let has_attempt_sequence = {
             let mut stmt = db.prepare("PRAGMA table_info(executions)")?;
             let names = stmt
@@ -884,17 +991,24 @@ impl Host {
         }
         Ok(())
     }
+    fn dev_cert_names_state(&self) -> (PathBuf, String) {
+        (
+            self.inner.config.data_dir.join("dev-cert-names.txt"),
+            dev_cert_name_list(&self.inner.config.dev_cert_names).join("\n"),
+        )
+    }
     fn tls_files(&self) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
         let (cert, key) = match (&self.inner.config.tls_cert, &self.inner.config.tls_key) {
             (Some(c), Some(k)) => (c.clone(), k.clone()),
             (None, None) => {
                 let cert = self.inner.config.data_dir.join("dev-cert.pem");
                 let key = self.inner.config.data_dir.join("dev-key.pem");
-                if !cert.exists() && !key.exists() {
-                    let generated = rcgen::generate_simple_self_signed(vec![
-                        "localhost".into(),
-                        "127.0.0.1".into(),
-                    ])?;
+                let (names_file, wanted) = self.dev_cert_names_state();
+                // A certificate made before names were recorded had the two defaults.
+                let existing = fs::read_to_string(&names_file)
+                    .unwrap_or_else(|_| "localhost\n127.0.0.1".into());
+                if !cert.exists() || !key.exists() || existing != wanted {
+                    let generated = dev_certificate(&self.inner.config.dev_cert_names)?;
                     atomic_file(&key, generated.key_pair.serialize_pem().as_bytes())?;
                     #[cfg(unix)]
                     {
@@ -902,6 +1016,7 @@ impl Host {
                         fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
                     }
                     atomic_file(&cert, generated.cert.pem().as_bytes())?;
+                    atomic_file(&names_file, wanted.as_bytes())?;
                 }
                 (cert, key)
             }
@@ -1242,14 +1357,30 @@ struct PairRequest {
 }
 async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, ApiError> {
     let request: PairRequest = decode_json(&bytes)?;
-    let expected = host
+    let token_sha256 = digest(request.pairing_token.as_bytes());
+    let invited = host
         .inner
-        .config
-        .pairing_token
-        .as_ref()
-        .ok_or_else(forbidden)?;
-    if !constant_eq(expected.as_bytes(), request.pairing_token.as_bytes()) {
-        return Err(forbidden());
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT 1 FROM invites WHERE token_sha256=? AND client=? AND consumed IS NULL",
+            params![token_sha256, request.client_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(internal)?
+        .is_some();
+    if !invited {
+        let expected = host
+            .inner
+            .config
+            .pairing_token
+            .as_ref()
+            .ok_or_else(forbidden)?;
+        if !constant_eq(expected.as_bytes(), request.pairing_token.as_bytes()) {
+            return Err(forbidden());
+        }
     }
     if !valid_client_id(&request.client_id) {
         return Err(bad(
@@ -1264,44 +1395,85 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
     );
     let mut db = host.inner.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
-    if tx
-        .query_row(
-            "SELECT value FROM metadata WHERE key='pairing_consumed'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(internal)?
-        .is_some()
-    {
-        return Err(conflict(
-            "pairing_consumed",
-            "One-time token has already been consumed",
-        ));
-    }
-    if host
-        .inner
-        .config
-        .clients
-        .iter()
-        .any(|c| c.client_id == request.client_id)
-    {
-        return Err(conflict("client_exists", "Client ID already configured"));
-    }
+    let books: Vec<String> = if invited {
+        let used = tx
+            .execute(
+                "UPDATE invites SET consumed=? WHERE token_sha256=? AND client=? AND consumed IS NULL",
+                params![
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                    token_sha256,
+                    request.client_id
+                ],
+            )
+            .map_err(internal)?;
+        if used != 1 {
+            return Err(forbidden());
+        }
+        if host
+            .inner
+            .config
+            .clients
+            .iter()
+            .any(|c| c.client_id == request.client_id)
+            || tx
+                .query_row(
+                    "SELECT 1 FROM paired_clients WHERE client=?",
+                    [&request.client_id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(internal)?
+                .is_some()
+        {
+            return Err(conflict("client_exists", "Client ID already configured"));
+        }
+        Vec::new()
+    } else {
+        if tx
+            .query_row(
+                "SELECT value FROM metadata WHERE key='pairing_consumed'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .is_some()
+        {
+            return Err(conflict(
+                "pairing_consumed",
+                "One-time token has already been consumed",
+            ));
+        }
+        if host
+            .inner
+            .config
+            .clients
+            .iter()
+            .any(|c| c.client_id == request.client_id)
+        {
+            return Err(conflict("client_exists", "Client ID already configured"));
+        }
+        host.inner.config.pairing_book_ids.clone()
+    };
     tx.execute(
         "INSERT INTO paired_clients VALUES(?,?,?)",
         params![
             request.client_id,
             token,
-            serde_json::to_string(&host.inner.config.pairing_book_ids).map_err(internal)?
+            serde_json::to_string(&books).map_err(internal)?
         ],
     )
     .map_err(internal)?;
-    tx.execute("INSERT INTO metadata VALUES('pairing_consumed','true')", [])
-        .map_err(internal)?;
+    if !invited {
+        tx.execute("INSERT INTO metadata VALUES('pairing_consumed','true')", [])
+            .map_err(internal)?;
+    }
     tx.commit().map_err(internal)?;
     Ok(Json(
-        json!({"client_id":request.client_id,"token":token,"book_ids":host.inner.config.pairing_book_ids}),
+        json!({"client_id":request.client_id,"token":token,"book_ids":books}),
     ))
 }
 #[derive(Deserialize)]
@@ -1437,8 +1609,23 @@ async fn capabilities(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     host.authenticate(&headers)?;
+    let mut features = vec![
+        "durable_ledger",
+        "explicit_worker_lost_retry",
+        "cursor_snapshots",
+        "cas_cancel",
+        "scoped_artifacts",
+        "http_ranges",
+        "fenced_attempts",
+        "library_workers",
+        "resident_model_assets",
+        "invites",
+    ];
+    if host.inner.config.client_books {
+        features.push("client_books");
+    }
     Ok(Json(
-        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes},"features":["durable_ledger","explicit_worker_lost_retry","cursor_snapshots","cas_cancel","scoped_artifacts","http_ranges","fenced_attempts","library_workers","resident_model_assets"]}),
+        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes},"features":features}),
     ))
 }
 #[derive(Deserialize)]

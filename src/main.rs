@@ -16,6 +16,13 @@ enum Command {
         #[arg(long)]
         http_loopback: bool,
     },
+    /// Create a one-time pairing invite for one phone; works while `serve` runs.
+    Invite {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        #[arg(long)]
+        client: String,
+    },
     /// Serve a processor's C library over stdin/stdout, loaded once.
     Worker {
         #[arg(long)]
@@ -35,6 +42,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let config: Config = serde_json::from_slice(&std::fs::read(config)?)?;
             let host = Host::open(config)?;
             host.serve(http_loopback).await?;
+        }
+        Command::Invite { config, client } => {
+            let config: Config = serde_json::from_slice(&std::fs::read(config)?)?;
+            println!(
+                "{}",
+                serde_json::to_string(&whisperbook_companion::create_invite(&config, &client)?)?
+            );
         }
         Command::Worker { library, prefix } => {
             whisperbook_companion::worker::run(&library, &prefix)?

@@ -1279,3 +1279,150 @@ async fn pairing_rejects_an_invalid_client_id_with_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "invalid_client_id");
 }
+
+fn invite_token(value: &Value) -> String {
+    value["pairing_token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn invite_pairs_once_while_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open(config_with(
+        &dir.path().join("data"),
+        json!({"client_books": true}),
+    ))
+    .unwrap();
+    // The host holds the data-directory lock; the invite must still work.
+    let invite = create_invite(&host.inner.config, "phone-1").unwrap();
+    assert_eq!(invite["client_id"], "phone-1");
+    let body = json!({"pairing_token":invite_token(&invite),"client_id":"phone-1"});
+    let (status, value) = call(&host, "POST", "/v1/pair", None, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["book_ids"], json!([]));
+    let token = value["token"].as_str().unwrap();
+    let (status, caps) = call(&host, "GET", "/v1/capabilities", Some(token), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let features = caps["features"].as_array().unwrap();
+    assert!(features.contains(&json!("invites")));
+    assert!(features.contains(&json!("client_books")));
+    let (status, _) = call(&host, "POST", "/v1/pair", None, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &host,
+        "POST",
+        "/v1/books",
+        Some(token),
+        json!({"book_id":"mine"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn client_books_feature_only_when_enabled() {
+    let (_dir, host) = fixture();
+    let (_, caps) = call(
+        &host,
+        "GET",
+        "/v1/capabilities",
+        Some("alice-test-token-123456"),
+        Value::Null,
+    )
+    .await;
+    let features = caps["features"].as_array().unwrap();
+    assert!(features.contains(&json!("invites")));
+    assert!(!features.contains(&json!("client_books")));
+}
+
+#[test]
+fn invite_token_is_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open(config(&dir.path().join("data"))).unwrap();
+    let invite = create_invite(&host.inner.config, "phone-2").unwrap();
+    let token = invite_token(&invite);
+    assert!(token.len() >= 32);
+    let db = host.inner.db.lock().unwrap();
+    let stored: String = db
+        .query_row(
+            "SELECT token_sha256 FROM invites WHERE client='phone-2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, digest(token.as_bytes()));
+    assert_ne!(stored, token);
+    drop(db);
+    drop(host);
+    for entry in fs::read_dir(dir.path().join("data")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !bytes.windows(token.len()).any(|w| w == token.as_bytes()),
+                "token found in {path:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn invite_for_other_client_id_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open(config(&dir.path().join("data"))).unwrap();
+    let invite = create_invite(&host.inner.config, "phone-3").unwrap();
+    let (status, _) = call(
+        &host,
+        "POST",
+        "/v1/pair",
+        None,
+        json!({"pairing_token":invite_token(&invite),"client_id":"someone-else"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The refused attempt did not consume it.
+    let (status, _) = call(
+        &host,
+        "POST",
+        "/v1/pair",
+        None,
+        json!({"pairing_token":invite_token(&invite),"client_id":"phone-3"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(create_invite(&host.inner.config, "bad/id").is_err());
+    assert!(create_invite(&host.inner.config, "phone-3").is_err());
+}
+
+#[test]
+fn dev_cert_names_are_added_and_a_change_regenerates() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = Host::open(config(&data)).unwrap();
+    host.tls_files().unwrap();
+    let plain = fs::read(data.join("dev-cert.pem")).unwrap();
+    drop(host);
+    let named = config_with(
+        &data,
+        json!({"dev_cert_names":["192.168.1.5","mac-studio.local"]}),
+    );
+    let host = Host::open(named.clone()).unwrap();
+    host.tls_files().unwrap();
+    let pem = fs::read(data.join("dev-cert.pem")).unwrap();
+    assert_ne!(pem, plain);
+    let der = rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_slice()))
+        .next()
+        .unwrap()
+        .unwrap();
+    let der = der.as_ref();
+    assert!(der.windows(16).any(|w| w == b"mac-studio.local"));
+    assert!(der.windows(4).any(|w| w == [192, 168, 1, 5]));
+    // The same names keep the same certificate.
+    drop(host);
+    let host = Host::open(named.clone()).unwrap();
+    host.tls_files().unwrap();
+    assert_eq!(fs::read(data.join("dev-cert.pem")).unwrap(), pem);
+    drop(host);
+    // The invite reports the fingerprint of the certificate the server presents.
+    let invite = create_invite(&named, "phone-4").unwrap();
+    assert_eq!(invite["certificate_sha256"], digest(der));
+}

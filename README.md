@@ -1,6 +1,6 @@
 # Whisperbook Companion
 
-Private HTTPS job host for independently released Whisperbook processor CLIs. Version 0.1.0. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
+Private HTTPS job host for independently released Whisperbook processor CLIs. Version 0.2.0. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
 
 ## Run
 
@@ -31,9 +31,29 @@ Example startup-owned configuration (replace executable paths and tokens):
 
 All module paths must be existing absolute paths. The configured executable/arguments allowlist is never accepted in a request. Each binary must support `describe` (one JSON document) and `execute --store PATH` (one JSON Invocation on stdin; NDJSON events on stdout; diagnostics on stderr). Descriptions are checked on startup; module failure stops startup. Actual feature/model support remains the exact processor's responsibility: adapter IDs/versions must match, no features or adapters are silently substituted, and nonempty `required_features` are rejected until this host negotiates them.
 
-HTTPS is the default. Set both `tls_cert` and `tls_key` to use a provisioned PEM certificate/key. Without them, the host persists a development self-signed certificate for localhost/127.0.0.1 and prints its **DER certificate SHA-256** fingerprint to stderr. Verify the fingerprint out of band before pairing and pin that certificate. Never transmit the pairing/bearer token to an unverified server. Phone connections require an appropriate provisioned certificate or explicit fingerprint pinning. Native UI/Android Keystore handling is outside this host.
+HTTPS is the default. Set both `tls_cert` and `tls_key` to use a provisioned PEM certificate/key. Without them, the host persists a development self-signed certificate for localhost/127.0.0.1 plus any `dev_cert_names` and prints its **DER certificate SHA-256** fingerprint to stderr. Verify the fingerprint out of band before pairing and pin that certificate. Never transmit the pairing/bearer token to an unverified server. Phone connections require an appropriate provisioned certificate or explicit fingerprint pinning. Native UI/Android Keystore handling is outside this host.
+
+`dev_cert_names` (default `[]`) lists extra names for the self-signed certificate, so a phone on the LAN can reach the host by its LAN name or address: entries that parse as IP addresses become IP SANs, the rest DNS names (for example `["192.168.1.20","mac-studio.local"]`). The set of names is recorded in `data_dir/dev-cert-names.txt`; changing it regenerates the certificate and key at the next start, and the new fingerprint is printed. A provisioned `tls_cert`/`tls_key` ignores it.
 
 Optional one-time pairing: configure `pairing_token` (random, at least 16 characters) and `pairing_book_ids`. `POST /v1/pair` with `{"pairing_token":"...","client_id":"phone"}` returns a newly generated bearer token. Consumption and the new client survive restart; the same token cannot be reused. Pairing grants only the explicitly configured books. Protect configuration and data files; the host makes its data directory private on Unix. Book IDs have no wildcard interpretation.
+
+Per-phone invites: while `serve` is running (or stopped), `whisperbook-companion invite --config config.local.json --client NAME` prints `{"client_id":"NAME","pairing_token":"...","certificate_sha256":"HEX"}`. The token is random, valid once and only for that client ID; the ledger keeps only its SHA-256 (the token is shown once, on that stdout, and never logged). `certificate_sha256` is the DER SHA-256 of the certificate the server will present (the provisioned `tls_cert`, else the development certificate); if none exists yet it is `null` with a `certificate_note`, and the fingerprint is printed when `serve` first starts. Pairing with an invite (`POST /v1/pair` as above, with that `client_id`) grants no fixed books (`book_ids` is `[]`): with `client_books` on, the phone creates its own. A wrong client ID or token gives 403 and does not consume the invite. Reissuing for a client replaces its unused invite. The single `pairing_token` configuration path is unchanged and independent. The `invite` command opens the ledger directly (5 s busy timeout), so it never contends for the data-directory lock.
+
+### Modules, libraries and own books
+
+Each `modules` entry takes `adapter_id`, `adapter_version`, `binary`, `args`, `operations` and:
+
+- `kind`: `"command"` (default; one `binary execute --store ATTEMPT` process per job) or `"library"` (jobs share warm `worker` processes that keep a C library loaded).
+- `library`: absolute path of the processor's C library (`library` kind only).
+- `symbol_prefix`: the library's C symbol prefix, matching `^wb_[a-z]+$`.
+- `store`: the module's host store directory; `resident_assets` live in `<store>/objects/<sha256>`.
+- `resident_assets`: model files (artifact references) the module keeps in its store. Jobs may name them in `model_assets` without a client grant; they are hard-linked into the attempt, never copied, imported or granted. The store must be on the same filesystem as `data_dir`.
+- `max_workers`: worker processes that may run at once for the module, 1 to 8 (default 1).
+
+Top-level: `worker_binary` is the executable run as `worker` for library modules (default: this binary; the `worker --library PATH --prefix PREFIX` subcommand serves a library over stdin/stdout). `client_books` (default `false`) lets paired clients create and delete their own books; `max_books_per_client` (default 64) and `max_bytes_per_client` (default 4 GiB) limit only client-created books, not the configured `book_ids`. Capability `features` lists `invites` always and `client_books` only when enabled, alongside `library_workers` and `resident_model_assets`.
+
+- `POST /v1/books` with `{"book_id":"..."}` (IDs of 1..128 characters from `[A-Za-z0-9._:-]`) creates a book owned by the caller; repeating it is idempotent. 403 `client_books_disabled` when off; 409 `book_limit` past the limit.
+- `DELETE /v1/books/ID` deletes a client-created book, cancelling its running jobs and removing its grants and artifacts; the response state is `deleting` or `deleted`. Configured books cannot be deleted by clients.
 
 For isolated automated tests only, `serve --config config.local.json --http-loopback` permits plain HTTP on a loopback bind. Any non-loopback bind with this flag is rejected.
 
@@ -96,7 +116,7 @@ curl --cacert data/dev-cert.pem -H "Authorization: Bearer $COMPANION_TOKEN" \
 
 SQLite uses WAL and FULL synchronization. Content is SHA-256 addressed under `data/objects/SHA256`; atomic file writes are flushed before reference/grant/event transactions commit. Full reference tuples are immutable. A completion or committed audio chunk cannot become observable before all referenced/transitive output bytes have been verified and committed. Missing, corrupt, noncanonical, oversized or symlink output files fail the attempt. Malformed/out-of-order/cross-attempt events and provenance/profile mismatches also fail.
 
-A fixed worker pool claims jobs transactionally, increments the fence on every attempt, renews leases, and checks the live fence before publishing. Each processor receives an isolated directory containing copies of the declared inputs, never the global artifact store. Configured processor binaries are trusted local programs; this adapter is **not an operating-system sandbox**. Each processor has a 300-second wall limit, 1 MiB event limit, bounded retained diagnostics (64 KiB), and the configured individual artifact-size limit. Worker count is bounded; aggregate disk quotas and memory isolation require deployment-level controls.
+A fixed worker pool claims jobs transactionally, increments the fence on every attempt, renews leases, and checks the live fence before publishing. Each processor receives an isolated attempt directory in which the declared inputs are hard-linked read-only host objects (resident model assets are likewise linked from the module store), never the global artifact store itself; host objects are written read-only (0o400) so a processor cannot alter them. Configured processor binaries are trusted local programs; this adapter is **not an operating-system sandbox**. Each processor has a 300-second wall limit, 1 MiB event limit, bounded retained diagnostics (64 KiB), and the configured individual artifact-size limit. Worker count is bounded; aggregate disk quotas and memory isolation require deployment-level controls.
 
 Cancellation and completion compete in one SQLite transaction; exactly one terminal state wins. Cancellation increments the fence immediately; the live subprocess is killed on the next 250 ms supervisor check. A late/stale completion cannot adopt output. Control retry requires a retryable failure and is bounded by `max_attempts`. There is no automatic retry loop. On restart, queued jobs resume; interrupted running jobs become `failed` with `unavailable`, `retryable:true` and an explicit worker-lost message. The client must issue a CAS retry, which gets a new attempt and higher fence. An exclusive data-directory lock prevents two live hosts from recovering each other's jobs. Ctrl-C stops admission and aborts this host's workers; abrupt OS/process termination can leave an externally spawned subprocess running, but it cannot publish into the ledger.
 

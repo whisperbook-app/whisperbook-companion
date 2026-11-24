@@ -59,8 +59,20 @@ with tempfile.TemporaryDirectory(prefix="companion-tls-") as tmp:
                 raise AssertionError("one-time pairing reused")
             except urllib.error.HTTPError as error:
                 assert error.code == 409
+            invite = subprocess.run([binary, "invite", "--config", str(path), "--client", "invited-phone"],
+                                    capture_output=True, check=True, timeout=10)
+            invite = json.loads(invite.stdout)
             pem = (root / "data/dev-cert.pem").read_text()
             fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+            assert invite["certificate_sha256"] == fingerprint
+            paired = call("/v1/pair", {"pairing_token": invite["pairing_token"], "client_id": "invited-phone"})
+            assert paired["book_ids"] == []
+            assert call("/v1/capabilities", token=paired["token"])["features"].count("invites") == 1
+            try:
+                call("/v1/pair", {"pairing_token": invite["pairing_token"], "client_id": "invited-phone"})
+                raise AssertionError("invite reused")
+            except urllib.error.HTTPError as error:
+                assert error.code == 403
             stderr.flush()
             assert fingerprint in (root / "stderr.log").read_text()
             child.send_signal(signal.SIGINT)
@@ -75,4 +87,4 @@ with tempfile.TemporaryDirectory(prefix="companion-tls-") as tmp:
                               capture_output=True, timeout=5)
     assert rejected.returncode != 0
     assert b"restricted to explicit loopback" in rejected.stderr
-print("TLS, certificate fingerprint, bearer guard, one-time pairing, and HTTP boundary passed")
+print("TLS, certificate fingerprint, bearer guard, one-time pairing, invite pairing, and HTTP boundary passed")
