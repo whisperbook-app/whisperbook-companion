@@ -1,6 +1,6 @@
 # Whisperbook Companion
 
-Private HTTPS job host for independently released Whisperbook processor CLIs or C libraries. Version 0.2.4. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
+Private HTTPS job host for independently released Whisperbook processor CLIs or C libraries. Version 0.2.5. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
 
 ## Run
 
@@ -135,6 +135,7 @@ The ledger is host-private. Logical book adoption, accepted IDs, render selectio
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+python3 tests/https_smoke.py target/debug/whisperbook-companion
 ```
 
-Tests exercise simultaneous duplicate submits, immutable request conflicts, cancel/complete races, stale fences, missing/corrupt output rejection, partial NDJSON lines across supervisor ticks, bearer/book/execution scopes, upload digest/length verification, range bounds, cursor expiry, bounded workers, queued restart recovery, explicit interrupted-worker retry, one-time pairing persistence, exact adapter-version matching, listed adapter versions, one reused store per library worker, resident links kept between jobs, and references at schema version 2 and above. Processor fixtures are synthetic protocol probes and make no narration-quality claim.
+Tests exercise simultaneous duplicate submits, immutable request conflicts, cancel/complete races, stale fences, missing/corrupt output rejection, partial NDJSON lines across supervisor ticks, bearer/book/execution scopes, upload digest/length verification, range bounds, cursor expiry, bounded workers, queued restart recovery, explicit interrupted-worker retry, one-time pairing persistence, exact adapter-version matching, listed adapter versions, one reused store per library worker, resident links kept between jobs, references at schema version 2 and above, a storage limit that counts only uploaded bytes, retryable host-side staging, seat and import failures, token rotation by re-pairing, revoking a phone, and outputs that cannot import a server-held model file the request did not name. Processor fixtures are synthetic protocol probes and make no narration-quality claim.
