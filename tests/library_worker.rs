@@ -691,6 +691,101 @@ async fn in_place_write_into_a_linked_input_cannot_change_the_host_object() {
     stop(workers);
 }
 
+// ---- versions the processor lists, one store per worker ----
+
+/// A `describe` script for the fake: its own version is `version`, and it
+/// lists the "default" profile of `fake.run` at each of `listed`.
+fn describe_script(dir: &Path, version: &str, listed: &[&str]) -> std::path::PathBuf {
+    let profiles: Vec<Value> = listed
+        .iter()
+        .map(|v| json!({"profile_id":"default","adapter_id":"fake","adapter_version":v,"model_assets":[],"settings":{}}))
+        .collect();
+    let description = json!({"adapter_id":"fake","adapter_version":version,"wire_version":"1.0.0",
+        "operations":[{"operation_id":"fake.run","operation_versions":[1],"profiles":profiles}]});
+    let path = dir.join("describe.sh");
+    std::fs::write(&path, format!("#!/bin/sh\necho '{description}'\n")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[tokio::test]
+async fn listed_adapter_version_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = library_config(dir.path());
+    config["modules"][0]["adapter_version"] = json!("1.1.5");
+    config["modules"][0]["binary"] =
+        json!(describe_script(dir.path(), "1.1.5", &["1.1.0", "1.1.5"]));
+    let host = open(config).unwrap();
+    host.load_capabilities().await.unwrap();
+    let (status, body) = call(&host, "GET", "/v1/capabilities", Value::Null).await;
+    assert_eq!(status, 200, "{body}");
+    for f in ["listed_versions", "worker_stores"] {
+        assert!(
+            body["features"].as_array().unwrap().contains(&json!(f)),
+            "{f} missing: {body}"
+        );
+    }
+    let workers = host.start_workers();
+    let mut older = request(json!({"mode":"ok"}), &[], &[]);
+    older["execution_profile"]["adapter_version"] = json!("1.1.0");
+    let (status, body) = submit_request(&host, "older", older.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let done = settled(&host, "older", Duration::from_secs(20)).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    // The fake echoes the profile it received: the request reached it unchanged.
+    let provenance = &done["result"]["implementation_provenance"];
+    assert_eq!(provenance["adapter_version"], "1.1.0", "{done}");
+    assert_eq!(provenance["execution_profile"], older["execution_profile"]);
+    stop(workers);
+}
+
+#[tokio::test]
+async fn library_jobs_reuse_one_store_per_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = open(library_config(dir.path())).unwrap();
+    let attempts = dir.path().join("data").join("attempts");
+    let seat = attempts.join("fake-worker-0");
+    // What a worker killed mid-job could leave in its store for the next job.
+    std::fs::create_dir_all(seat.join("objects")).unwrap();
+    std::fs::write(seat.join("objects/planted"), b"x").unwrap();
+    std::fs::write(seat.join("stray"), b"x").unwrap();
+    let workers = host.start_workers();
+    let input = upload(&host, b"the first job's input").await;
+    let input_path = format!("objects/{}", input["sha256"].as_str().unwrap());
+    // The first job has an input linked and writes a file of its own.
+    let payload =
+        json!({"mode":"inode","inode_path":"objects/planted","write_path":"objects/leftover"});
+    let (status, body) = submit_request(&host, "first", request(payload, &[&input], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let first = settled(&host, "first", Duration::from_secs(20)).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    assert_eq!(progress(&first)["message"], seat.to_str().unwrap());
+    assert_eq!(seen_inode(&first), 0, "the first job saw a leftover file");
+    let mut last = first;
+    for (id, path) in [
+        ("second", "objects/leftover"),
+        ("third", input_path.as_str()),
+    ] {
+        let payload = json!({"mode":"inode","inode_path":path});
+        let (status, body) = submit_request(&host, id, request(payload, &[], &[])).await;
+        assert_eq!(status, 200, "{body}");
+        let done = settled(&host, id, Duration::from_secs(20)).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(
+            progress(&done)["message"],
+            seat.to_str().unwrap(),
+            "{id} ran in another store"
+        );
+        assert_eq!(seen_inode(&done), 0, "{id} saw {path} from the first job");
+        last = done;
+    }
+    assert_eq!(calls(&last), 3, "the jobs did not share one warm worker");
+    stop(workers);
+}
+
 #[test]
 fn command_only_config_opens_with_a_new_relative_data_dir() {
     let dir = tempfile::tempdir().unwrap();

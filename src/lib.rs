@@ -203,7 +203,8 @@ struct Inner {
     config: Config,
     db: Mutex<Connection>,
     capabilities: Mutex<Vec<Value>>,
-    /// One worker pool per `library` module, by adapter ID.
+    /// One worker pool per `library` module, by adapter ID. Each pool seat owns
+    /// one attempt store, reused for every job it runs.
     pools: HashMap<String, WorkerPool>,
     /// The processor wall limit, `WALL_LIMIT` unless a test overrides it.
     wall_limit: Mutex<Duration>,
@@ -674,6 +675,10 @@ impl Host {
                     {
                         return Err("library modules need an absolute existing library file, a symbol_prefix matching ^wb_[a-z]+$ and an existing store directory".into());
                     }
+                    // It names the module's worker stores, so it must be path-free.
+                    if !valid_client_id(&m.adapter_id) {
+                        return Err("library module adapter_id must be 1..64 characters from [A-Za-z0-9._-]".into());
+                    }
                 }
             }
         }
@@ -759,6 +764,7 @@ impl Host {
                             library.clone(),
                             prefix.clone(),
                             m.max_workers,
+                            &config.data_dir.join("attempts"),
                         ),
                     );
                 }
@@ -803,6 +809,22 @@ impl Host {
         }
         fs::create_dir_all(config.data_dir.join("objects"))?;
         fs::create_dir_all(config.data_dir.join("attempts"))?;
+        // A worker store holds a job's files only while the job runs; clear
+        // any a previous host left behind (the data-directory lock is held).
+        let worker_stores: Vec<String> = config
+            .modules
+            .iter()
+            .filter(|m| m.kind == ModuleKind::Library)
+            .map(|m| format!("{}-worker-", m.adapter_id))
+            .collect();
+        if !worker_stores.is_empty() {
+            for entry in fs::read_dir(config.data_dir.join("attempts"))?.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if worker_stores.iter().any(|p| name.starts_with(p.as_str())) {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
         let mut db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
         #[cfg(unix)]
         {
@@ -1655,6 +1677,8 @@ async fn capabilities(
         "resident_model_assets",
         "invites",
         "required_features",
+        "listed_versions",
+        "worker_stores",
     ];
     if host.inner.config.client_books {
         features.push("client_books");
@@ -1979,7 +2003,57 @@ async fn submit(
     let client = host.authenticate(&headers)?;
     host.submit_for(&client, request).map(Json)
 }
+/// The entry for the request's operation in `adapter_id`'s held `describe` document.
+fn held_operation<'a>(held: &'a [Value], adapter_id: &str, request: &Value) -> Option<&'a Value> {
+    held.iter()
+        .find(|m| m["adapter_id"] == adapter_id)
+        .and_then(|m| m["description"]["operations"].as_array())
+        .and_then(|ops| {
+            ops.iter()
+                .find(|op| op["operation_id"] == request["operation_id"])
+        })
+}
+/// The operation's profile entry listing the request's `profile_id` at its `adapter_version`.
+fn listed_profile<'a>(operation: Option<&'a Value>, request: &Value) -> Option<&'a Value> {
+    let profile = &request["execution_profile"];
+    operation
+        .and_then(|op| op["profiles"].as_array())
+        .and_then(|list| {
+            list.iter().find(|p| {
+                p["profile_id"] == profile["profile_id"]
+                    && p["adapter_version"] == profile["adapter_version"]
+            })
+        })
+}
 impl Host {
+    /// A request's adapter version is accepted for a module when it is the
+    /// module's configured version (which its `describe` reported at startup),
+    /// or when the module's held `describe` document lists the request's
+    /// `profile_id` at that `adapter_version` among the operation's profile
+    /// entries. With no document held only the configured version passes. The
+    /// request is never rewritten: the processor receives the version sent.
+    fn check_adapter_version(&self, request: &Value, module: &Module) -> Result<(), ApiError> {
+        let profile = &request["execution_profile"];
+        if profile["adapter_version"] == module.adapter_version.as_str() {
+            return Ok(());
+        }
+        let held = self.inner.capabilities.lock().unwrap();
+        let operation = held_operation(&held, &module.adapter_id, request);
+        if listed_profile(operation, request).is_some() {
+            return Ok(());
+        }
+        Err(bad(
+            "unsupported_profile",
+            format!(
+                "Adapter version {} of profile {} is neither the installed {} {} nor listed by its describe for {}; no fallback",
+                profile["adapter_version"].as_str().unwrap_or(""),
+                profile["profile_id"].as_str().unwrap_or(""),
+                module.adapter_id,
+                module.adapter_version,
+                request["operation_id"].as_str().unwrap_or(""),
+            ),
+        ))
+    }
     /// A required feature is accepted only when the module's held `describe` document
     /// advertises it for this operation, on the operation entry or on the matching
     /// profile entry (`profile_id` + `adapter_version`). A matching entry that lists
@@ -1993,23 +2067,8 @@ impl Host {
             return Ok(());
         }
         let held = self.inner.capabilities.lock().unwrap();
-        let operation = held
-            .iter()
-            .find(|m| m["adapter_id"] == module.adapter_id.as_str())
-            .and_then(|m| m["description"]["operations"].as_array())
-            .and_then(|ops| {
-                ops.iter()
-                    .find(|op| op["operation_id"] == request["operation_id"])
-            });
-        let profile = &request["execution_profile"];
-        let entry = operation
-            .and_then(|op| op["profiles"].as_array())
-            .and_then(|list| {
-                list.iter().find(|p| {
-                    p["profile_id"] == profile["profile_id"]
-                        && p["adapter_version"] == profile["adapter_version"]
-                })
-            });
+        let operation = held_operation(&held, &module.adapter_id, request);
+        let entry = listed_profile(operation, request);
         let lists = |node: Option<&Value>, feature: &str| {
             node.and_then(|n| n["features"].as_array())
                 .is_some_and(|l| l.iter().any(|f| f == feature))
@@ -2052,12 +2111,7 @@ impl Host {
                     "No configured adapter implements the requested operation",
                 )
             })?;
-        if request.request["execution_profile"]["adapter_version"] != module.adapter_version {
-            return Err(bad(
-                "unsupported_profile",
-                "Adapter version does not match installed module; no fallback",
-            ));
-        }
+        self.check_adapter_version(&request.request, module)?;
         self.check_required_features(&request.request, module)?;
         let canonical = String::from_utf8(canonical(&request.request)?).map_err(internal)?;
         let key = exec_key(&client.client_id, &request.execution_id);
@@ -2535,12 +2589,103 @@ impl Host {
             .unwrap()
             .clone();
         let attempt_id = format!("{}-attempt-{}", claim.public(), claim.attempt);
+        let invocation =
+            json!({"execution_id":claim.public(),"attempt_id":attempt_id,"request":claim.request});
+        if module.kind == ModuleKind::Library {
+            return self
+                .execute_library(&module, &claim, attempt_id, &invocation)
+                .await;
+        }
+        // A command gets a fresh store for each attempt.
         let store = self.inner.config.data_dir.join("attempts").join(format!(
             "{}-{}",
             digest(claim.id.as_bytes()),
             claim.fence
         ));
         fs::create_dir_all(store.join("objects")).map_err(internal)?;
+        self.link_inputs(&module, &claim, &store)?;
+        let mut events = AttemptEvents {
+            claim: &claim,
+            store: &store,
+            attempt_id,
+            expected: 0,
+            terminal: None,
+        };
+        match self.run_command(&module, &invocation, &mut events).await? {
+            Ran::LeaseLost => Ok(()),
+            Ran::Ended => self.finish_events(events),
+        }
+    }
+    /// Runs a library attempt on one seat of the module's worker pool. The seat
+    /// is held from before the inputs are linked into its store until the
+    /// events are published, so no other job touches that store meanwhile.
+    async fn execute_library(
+        &self,
+        module: &Module,
+        claim: &Claim,
+        attempt_id: String,
+        invocation: &Value,
+    ) -> Result<(), ApiError> {
+        let pool = self
+            .inner
+            .pools
+            .get(&module.adapter_id)
+            .ok_or_else(|| internal("library module has no worker pool"))?;
+        let Some((mut seat, store)) = self.ready_seat(pool, claim).await? else {
+            return Ok(());
+        };
+        self.link_inputs(module, claim, &store)?;
+        let mut events = AttemptEvents {
+            claim,
+            store: &store,
+            attempt_id,
+            expected: 0,
+            terminal: None,
+        };
+        match self
+            .run_library(pool, &mut seat, invocation, &mut events)
+            .await?
+        {
+            Ran::LeaseLost => Ok(()),
+            Ran::Ended => self.finish_events(events),
+        }
+    }
+    /// Waits for a free seat and readies its store, renewing the lease
+    /// meanwhile. `None` when the lease was lost (the attempt is failed).
+    async fn ready_seat<'p>(
+        &self,
+        pool: &'p WorkerPool,
+        claim: &Claim,
+    ) -> Result<Option<(pool::Held<'p>, PathBuf)>, ApiError> {
+        let ready = async {
+            let mut seat = pool.seat().await?;
+            let store = seat.prepare().await?;
+            Ok::<_, ApiError>((seat, store))
+        };
+        tokio::pin!(ready);
+        let mut renew = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                biased;
+                _ = renew.tick() => {
+                    if !self.renew(&claim.id, claim.fence)? {
+                        self.fail_attempt(&claim.id, claim.fence, "unavailable", "Attempt lease expired; worker lost", true)?;
+                        return Ok(None);
+                    }
+                }
+                ready = &mut ready => return ready.map(Some),
+            }
+        }
+    }
+    /// Links the request's inputs into `store/objects`: resident model assets
+    /// from the module's store, never copied; other inputs from the host object
+    /// store. A library module's host-only `profiles/` are linked too.
+    fn link_inputs(
+        &self,
+        module: &Module,
+        claim: &Claim,
+        store: &std::path::Path,
+    ) -> Result<(), ApiError> {
         let refs: Vec<ArtifactRef> =
             serde_json::from_value(claim.request["input_artifacts"].clone()).map_err(internal)?;
         let resident = self.resident_model_assets(&claim.request)?;
@@ -2575,23 +2720,7 @@ impl Host {
                 }
             }
         }
-        let invocation =
-            json!({"execution_id":claim.public(),"attempt_id":attempt_id,"request":claim.request});
-        let mut events = AttemptEvents {
-            claim: &claim,
-            store: &store,
-            attempt_id,
-            expected: 0,
-            terminal: None,
-        };
-        let ran = match module.kind {
-            ModuleKind::Command => self.run_command(&module, &invocation, &mut events).await?,
-            ModuleKind::Library => self.run_library(&module, &invocation, &mut events).await?,
-        };
-        match ran {
-            Ran::LeaseLost => Ok(()),
-            Ran::Ended => self.finish_events(events),
-        }
+        Ok(())
     }
     /// Runs one `binary execute --store ATTEMPT` child and feeds its stdout lines.
     async fn run_command(
@@ -2691,21 +2820,17 @@ impl Host {
         }
         Ok(Ran::Ended)
     }
-    /// Runs the invocation on the module's warm worker pool and feeds the
+    /// Runs the invocation on the held seat's warm worker and feeds the
     /// returned NDJSON through the same line rules as a command's stdout.
     async fn run_library(
         &self,
-        module: &Module,
+        pool: &WorkerPool,
+        seat: &mut pool::Held<'_>,
         invocation: &Value,
         events: &mut AttemptEvents<'_>,
     ) -> Result<Ran, ApiError> {
         let (claim, store) = (events.claim, events.store);
-        let pool = self
-            .inner
-            .pools
-            .get(&module.adapter_id)
-            .ok_or_else(|| internal("library module has no worker pool"))?;
-        let call = pool.call(store, invocation, self.wall_limit());
+        let call = seat.call(invocation, self.wall_limit());
         tokio::pin!(call);
         let mut renew = tokio::time::interval(Duration::from_millis(250));
         let output = loop {
@@ -2817,7 +2942,14 @@ impl Host {
             serde_json::from_value(claim.request["input_artifacts"].clone()).map_err(internal)?;
         let granted: HashSet<ArtifactRef> = input_refs.iter().cloned().collect();
         if kind == "completed" {
-            validate_result(&event["result"], &claim.request, &granted)?;
+            let installed = self
+                .inner
+                .config
+                .modules
+                .iter()
+                .find(|m| m.adapter_id == claim.request["execution_profile"]["adapter_id"])
+                .map(|m| m.adapter_version.as_str());
+            validate_result(&event["result"], &claim.request, &granted, installed)?;
             // Resident model assets are server-held; no output may publish one.
             let outputs: Vec<ArtifactRef> =
                 serde_json::from_value(event["result"]["output_refs"].clone()).map_err(internal)?;
@@ -3116,10 +3248,14 @@ fn validate_event(event: &Value, id: &str, attempt: &str, sequence: u64) -> Resu
     }
     Ok(())
 }
+/// `installed` is the module's configured adapter version: a processor running
+/// a listed older version may name itself in provenance by the version it is,
+/// while its `execution_profile` must still be exactly the one requested.
 fn validate_result(
     result: &Value,
     request: &Value,
     granted: &HashSet<ArtifactRef>,
+    installed: Option<&str>,
 ) -> Result<(), ApiError> {
     closed_object(
         result,
@@ -3203,7 +3339,8 @@ fn validate_result(
     )?;
     if provenance["execution_profile"] != request["execution_profile"]
         || provenance["adapter_id"] != request["execution_profile"]["adapter_id"]
-        || provenance["adapter_version"] != request["execution_profile"]["adapter_version"]
+        || (provenance["adapter_version"] != request["execution_profile"]["adapter_version"]
+            && installed.is_none_or(|v| provenance["adapter_version"] != v))
         || !provenance["diagnostic"].is_boolean()
     {
         return Err(bad(

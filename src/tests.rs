@@ -1550,3 +1550,76 @@ fn required_features_fail_closed_without_description() {
     assert_eq!(e.code, "unsupported");
     assert!(e.message.contains("genders.v1"), "{}", e.message);
 }
+/// A held description of the fixture module listing its "default" profile of
+/// `document.capture` at each of `versions`.
+fn describe_versions(versions: &[&str]) -> Vec<Value> {
+    let profiles: Vec<Value> = versions
+        .iter()
+        .map(|v| json!({"profile_id":"default","adapter_id":"test","adapter_version":v,"model_assets":[],"settings":{}}))
+        .collect();
+    vec![
+        json!({"adapter_id":"test","adapter_version":"0.1.0","allowed_operations":["document.capture"],"description":{"wire_version":"1.2.0","adapter_id":"test","adapter_version":"0.1.0","diagnostic":false,"operations":[{"operation_id":"document.capture","operation_versions":[1],"profiles":profiles}]}}),
+    ]
+}
+fn versioned(id: &str, version: &str) -> SubmitRequest {
+    let mut s = submission(id, "ok");
+    s.request["execution_profile"]["adapter_version"] = json!(version);
+    s
+}
+#[test]
+fn unlisted_adapter_version_is_refused() {
+    let (_dir, host) = fixture();
+    *host.inner.capabilities.lock().unwrap() = describe_versions(&["0.0.9", "0.1.0"]);
+    let e = host
+        .submit_for(&client(&host), versioned("v1", "9.9.9"))
+        .unwrap_err();
+    assert_eq!(e.code, "unsupported_profile");
+    assert!(e.message.contains("9.9.9"), "{}", e.message);
+    // A listed version counts only for the profile that lists it.
+    let mut other = versioned("v2", "0.0.9");
+    other.request["execution_profile"]["profile_id"] = json!("other");
+    let e = host.submit_for(&client(&host), other).unwrap_err();
+    assert_eq!(e.code, "unsupported_profile");
+    // With no description held, no version but the configured one is accepted.
+    host.inner.capabilities.lock().unwrap().clear();
+    let e = host
+        .submit_for(&client(&host), versioned("v3", "0.0.9"))
+        .unwrap_err();
+    assert_eq!(e.code, "unsupported_profile");
+    assert!(e.message.contains("0.0.9"), "{}", e.message);
+}
+#[test]
+fn command_module_runs_a_listed_version_unchanged() {
+    let (_dir, host) = fixture();
+    *host.inner.capabilities.lock().unwrap() = describe_versions(&["0.0.9", "0.1.0"]);
+    host.submit_for(&client(&host), versioned("older", "0.0.9"))
+        .unwrap();
+    // The claim's request is the invocation's request, as the client sent it.
+    let claim = host.claim_next().unwrap().unwrap();
+    assert_eq!(
+        claim.request["execution_profile"]["adapter_version"],
+        "0.0.9"
+    );
+}
+#[tokio::test]
+async fn listed_version_result_may_name_the_installed_version() {
+    let (_dir, host) = fixture();
+    *host.inner.capabilities.lock().unwrap() = describe_versions(&["0.0.9", "0.1.0"]);
+    // Like Voice, the fixture's provenance names its installed version (0.1.0)
+    // and echoes the requested profile (0.0.9) unchanged.
+    host.submit_for(&client(&host), versioned("older", "0.0.9"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.execute(claim).await.unwrap();
+    assert_eq!(current(&host, "older")["snapshot"]["state"], "completed");
+    // Any other provenance version is still an integrity failure.
+    host.submit_for(&client(&host), versioned("stray", "0.0.9"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    let mut event = completed(&claim);
+    event["result"]["implementation_provenance"]["adapter_version"] = json!("0.0.8");
+    let e = host
+        .publish(&claim, std::path::Path::new("unused"), event)
+        .unwrap_err();
+    assert_eq!(e.code, "integrity_failure");
+}
