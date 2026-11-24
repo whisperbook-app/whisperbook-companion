@@ -10,8 +10,13 @@
 // inode (0 when absent) of <store>/<payload "inode_path">.
 // Independent of the mode: "write_path" truncates and rewrites that file in
 // place (abort() if it cannot); "rewrite_path" replaces that file by a copy of
-// itself through a temp file and rename; "emit_sha" (with "emit_len",
-// "emit_media") lists one output ref in the completed result.
+// itself through a temp file and rename; "stage_dir" makes that directory and
+// writes a file "staged" in it (as Voice stages its engine in engine-work/);
+// "list_path" adds a progress event whose message is "list:" and the
+// comma-separated paths of every entry under <store>/<list_path>, recursively,
+// relative to it; "emit_sha" (with "emit_len", "emit_media") lists one output
+// ref in the completed result.
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,6 +81,27 @@ static long long now_ms(void) {
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+// Appends to out (at *n) the paths of every entry under root/rel, recursively,
+// relative to root and comma-separated.
+static void list_tree(const char *root, const char *rel, char *out, size_t cap, size_t *n) {
+    char path[4600];
+    snprintf(path, sizeof path, rel[0] ? "%s/%s" : "%s%s", root, rel);
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[1024], full[5700];
+        snprintf(child, sizeof child, rel[0] ? "%s/%s" : "%s%s", rel, e->d_name);
+        if (*n + strlen(child) + 2 < cap)
+            *n += (size_t)snprintf(out + *n, cap - *n, "%s%s", *n ? "," : "", child);
+        snprintf(full, sizeof full, "%s/%s", root, child);
+        struct stat st;
+        if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) list_tree(root, child, out, cap, n);
+    }
+    closedir(d);
+}
+
 // Writes s into out as JSON string content, escaping quotes and backslashes.
 static void escape(const char *s, char *out, size_t cap) {
     size_t n = 0;
@@ -124,6 +150,24 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
         fclose(out);
         if (rename(tmp, path) != 0) abort();
     }
+    field(invocation_json, "stage_dir", rel, sizeof rel);
+    if (rel[0]) {
+        snprintf(path, sizeof path, "%s/%s", store_path, rel);
+        mkdir(path, 0700);
+        snprintf(path, sizeof path, "%s/%s/staged", store_path, rel);
+        FILE *f = fopen(path, "w");
+        if (!f) abort();
+        fputs("staged", f);
+        fclose(f);
+    }
+    char listing[8192] = "";
+    field(invocation_json, "list_path", rel, sizeof rel);
+    int list = rel[0] != 0;
+    if (list) {
+        size_t used = 0;
+        snprintf(path, sizeof path, "%s/%s", store_path, rel);
+        list_tree(path, "", listing, sizeof listing, &used);
+    }
     char emit_sha[128], emit_media[128];
     field(invocation_json, "emit_sha", emit_sha, sizeof emit_sha);
     field(invocation_json, "emit_media", emit_media, sizeof emit_media);
@@ -152,7 +196,7 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
     size_t store_cap = 2 * strlen(store_path) + 4;
     char *store = malloc(store_cap);
     escape(store_path, store, store_cap);
-    size_t cap = strlen(profile) + strlen(store) + strlen(emit) + 3 * (sizeof exec_id + sizeof attempt) + 1024;
+    size_t cap = strlen(profile) + strlen(store) + strlen(emit) + strlen(listing) + 4 * (sizeof exec_id + sizeof attempt) + 1024;
     char *out = malloc(cap);
     size_t n = (size_t)snprintf(out, cap,
         "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":0,"
@@ -176,6 +220,13 @@ char *wb_fake_call(const char *store_path, const char *invocation_json) {
             "\"type\":\"progress\",\"done\":%lld,\"total\":%lld,"
             "\"message\":\"inode\"}\n",
             exec_id, attempt, sequence++, ino, ino);
+    }
+    if (list) {
+        n += (size_t)snprintf(out + n, cap - n,
+            "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":%d,"
+            "\"type\":\"progress\",\"done\":0,\"total\":0,"
+            "\"message\":\"list:%s\"}\n",
+            exec_id, attempt, sequence++, listing);
     }
     snprintf(out + n, cap - n,
         "{\"execution_id\":\"%s\",\"attempt_id\":\"%s\",\"sequence\":%d,"

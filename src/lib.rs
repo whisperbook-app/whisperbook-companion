@@ -759,11 +759,10 @@ impl Host {
                     pools.insert(
                         m.adapter_id.clone(),
                         WorkerPool::new(
-                            &m.adapter_id,
+                            m,
                             binary.clone(),
                             library.clone(),
                             prefix.clone(),
-                            m.max_workers,
                             &config.data_dir.join("attempts"),
                         ),
                     );
@@ -2613,7 +2612,12 @@ impl Host {
         };
         match self.run_command(&module, &invocation, &mut events).await? {
             Ran::LeaseLost => Ok(()),
-            Ran::Ended => self.finish_events(events),
+            Ran::Ended => {
+                self.finish_events(events)?;
+                // Objects are durable in the host before deleting the isolated attempt store.
+                let _ = fs::remove_dir_all(&store);
+                Ok(())
+            }
         }
     }
     /// Runs a library attempt on one seat of the module's worker pool. The seat
@@ -2679,7 +2683,7 @@ impl Host {
     }
     /// Links the request's inputs into `store/objects`: resident model assets
     /// from the module's store, never copied; other inputs from the host object
-    /// store. A library module's host-only `profiles/` are linked too.
+    /// store. (A library seat links its module's `profiles/` itself.)
     fn link_inputs(
         &self,
         module: &Module,
@@ -2693,31 +2697,12 @@ impl Host {
             let to = store.join("objects").join(&reference.sha256);
             if resident.contains(reference) {
                 // Verified at startup; never copied, so a failed link is retryable.
+                // A library seat already holds it: the link is kept, not made again.
                 let owner = module.store.as_ref().ok_or_else(|| internal("no store"))?;
-                let from = owner.join("objects").join(&reference.sha256);
-                link_strict(&from, &to).map_err(|e| match e.code {
-                    "link_crosses_devices" => bad("unavailable", e.message),
-                    _ => e,
-                })?;
+                pool::keep_or_link(&owner.join("objects").join(&reference.sha256), &to)?;
             } else {
                 self.validate_stored(reference)?;
                 link_or_copy(&self.object_path(&reference.sha256), &to)?;
-            }
-        }
-        if let (ModuleKind::Library, Some(owner)) = (module.kind, &module.store) {
-            let profiles = owner.join("profiles");
-            if profiles.is_dir() {
-                fs::create_dir_all(store.join("profiles")).map_err(internal)?;
-                for entry in fs::read_dir(&profiles).map_err(internal)? {
-                    let entry = entry.map_err(internal)?;
-                    if entry.file_type().map_err(internal)?.is_file() {
-                        let to = store.join("profiles").join(entry.file_name());
-                        link_strict(&entry.path(), &to).map_err(|e| match e.code {
-                            "link_crosses_devices" => bad("unavailable", e.message),
-                            _ => e,
-                        })?;
-                    }
-                }
             }
         }
         Ok(())
@@ -2891,7 +2876,7 @@ impl Host {
         }
     }
     /// After the processor's output ends: requires and publishes its terminal
-    /// event, then removes the attempt store.
+    /// event. (The caller then frees the attempt store.)
     fn finish_events(&self, events: AttemptEvents<'_>) -> Result<(), ApiError> {
         let event = events.terminal.ok_or_else(|| {
             bad(
@@ -2899,10 +2884,7 @@ impl Host {
                 "Processor exited without a terminal event",
             )
         })?;
-        self.publish(events.claim, events.store, event)?;
-        // Objects are durable in the host before deleting the isolated attempt store.
-        let _ = fs::remove_dir_all(events.store);
-        Ok(())
+        self.publish(events.claim, events.store, event)
     }
     fn publish(
         &self,

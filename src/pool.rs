@@ -4,17 +4,23 @@
 //! `whisperbook-companion worker` subprocess that keeps the processor's models
 //! loaded. A job holds one seat from before its inputs are linked until its
 //! output is published, so the store path a worker sees never changes and a
-//! processor that keys warm state by that path stays warm. The store holds a
-//! job's files only while the job runs: it is emptied before each job and
-//! removed when the seat is freed. A worker that dies, answers `{"error":…}`,
-//! breaks the protocol, overruns its wall limit or is killed for a cancelled
-//! attempt is dropped; the next job on its seat waits for it to exit, empties
-//! the store and starts a new one.
-use crate::{ApiError, bad, internal, wall_limit_exceeded};
+//! processor that keys warm state by that path stays warm.
+//!
+//! Between jobs a seat's store keeps only its links to the module's resident
+//! model assets (`objects/<sha256>`) and `profiles/*`, so their files' ctime
+//! does not change from job to job; a link stays only while it is the module
+//! store's own file (same inode), and is made again otherwise. Everything else
+//! a job leaves is removed when the seat is freed and again before the next
+//! job. A worker that dies, answers `{"error":…}`, breaks the protocol, overruns
+//! its wall limit or is killed for a cancelled attempt is dropped; the next job
+//! on its seat waits for it to exit, empties the store completely, links in
+//! fresh and starts a new worker.
+use crate::{ApiError, Module, bad, internal, wall_limit_exceeded};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -41,6 +47,11 @@ pub(crate) struct WorkerPool {
     binary: PathBuf,
     library: PathBuf,
     prefix: String,
+    /// The module's host store: `objects/<sha256>` of each resident asset,
+    /// and `profiles/`.
+    module_store: PathBuf,
+    /// The resident assets' digests, linked into every seat's `objects/`.
+    resident: Vec<String>,
     /// One permit per seat no job holds.
     open: Semaphore,
     /// The seats no job holds.
@@ -129,30 +140,36 @@ impl Drop for Busy<'_> {
 }
 
 impl WorkerPool {
-    /// A pool whose seat `n` stores its jobs in `<attempts>/<adapter_id>-worker-<n>`.
+    /// The pool of a `library` module, whose seat `n` stores its jobs in
+    /// `<attempts>/<adapter_id>-worker-<n>`.
     pub(crate) fn new(
-        adapter_id: &str,
+        module: &Module,
         binary: PathBuf,
         library: PathBuf,
         prefix: String,
-        max_workers: usize,
         attempts: &Path,
     ) -> Self {
         // Reversed, so the first job takes seat 0.
-        let seats = (0..max_workers)
+        let seats = (0..module.max_workers)
             .rev()
             .map(|n| Seat {
-                store: attempts.join(format!("{adapter_id}-worker-{n}")),
+                store: attempts.join(format!("{}-worker-{n}", module.adapter_id)),
                 worker: None,
                 last: None,
             })
             .collect();
         Self {
-            adapter_id: adapter_id.into(),
+            adapter_id: module.adapter_id.clone(),
             binary,
             library,
             prefix,
-            open: Semaphore::new(max_workers),
+            module_store: module.store.clone().unwrap_or_default(),
+            resident: module
+                .resident_assets
+                .iter()
+                .map(|a| a.sha256.clone())
+                .collect(),
+            open: Semaphore::new(module.max_workers),
             free: Mutex::new(seats),
             busy: Mutex::new(HashMap::new()),
         }
@@ -222,20 +239,96 @@ impl WorkerPool {
     }
 }
 
+impl WorkerPool {
+    /// Whether `link`, inside a seat's store at `kept` (`objects` or
+    /// `profiles`), is one this pool keeps between jobs: a link to the module
+    /// store's own file (same inode) for a resident asset or a profile.
+    fn keeps(&self, kept: &str, link: &Path) -> bool {
+        let Some(name) = link.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if kept == "objects" && !self.resident.iter().any(|sha| sha == name) {
+            return false;
+        }
+        same_file(&self.module_store.join(kept).join(name), link)
+    }
+
+    /// Removes everything a job left in `store` except the links kept between
+    /// jobs. Directories left empty are removed, the store itself included.
+    fn prune(&self, store: &Path) -> std::io::Result<()> {
+        let entries = match fs::read_dir(store) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let holds_links = ["objects", "profiles"].contains(&name)
+                && fs::symlink_metadata(&path)?.file_type().is_dir();
+            if !holds_links {
+                remove_any(&path)?;
+                continue;
+            }
+            for child in fs::read_dir(&path)? {
+                let child = child?.path();
+                if !self.keeps(name, &child) {
+                    remove_any(&child)?;
+                }
+            }
+            if fs::read_dir(&path)?.next().is_none() {
+                fs::remove_dir(&path)?;
+            }
+        }
+        if fs::read_dir(store)?.next().is_none() {
+            fs::remove_dir(store)?;
+        }
+        Ok(())
+    }
+
+    /// Links every resident asset into `store/objects` and every profile into
+    /// `store/profiles`, keeping each link that is already the module store's
+    /// own file.
+    fn link_kept(&self, store: &Path) -> Result<(), ApiError> {
+        for sha in &self.resident {
+            keep_or_link(
+                &self.module_store.join("objects").join(sha),
+                &store.join("objects").join(sha),
+            )?;
+        }
+        let profiles = self.module_store.join("profiles");
+        if profiles.is_dir() {
+            fs::create_dir_all(store.join("profiles")).map_err(internal)?;
+            for entry in fs::read_dir(&profiles).map_err(internal)? {
+                let entry = entry.map_err(internal)?;
+                if entry.file_type().map_err(internal)?.is_file() {
+                    keep_or_link(
+                        &entry.path(),
+                        &store.join("profiles").join(entry.file_name()),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Held<'_> {
     fn seat(&mut self) -> &mut Seat {
         self.seat.as_mut().expect("a held seat")
     }
 
-    /// Readies the seat's store for a new job and returns its path. A worker
-    /// that did not come back healthy from its last job is first waited for;
-    /// then everything an earlier job left in the store is removed and an
-    /// empty `objects/` is made.
+    /// Readies the seat's store for a new job and returns its path. Under a
+    /// warm worker, everything an earlier job left is removed except the kept
+    /// links. A worker that did not come back healthy from its last job is
+    /// first waited for, then the store is emptied completely. Either way the
+    /// resident assets and profiles are then linked in (kept links stay).
     pub(crate) async fn prepare(&mut self) -> Result<PathBuf, ApiError> {
+        let pool = self.pool;
         let seat = self.seat();
         if seat.worker.as_ref().is_some_and(|w| w.process.exited()) {
             seat.worker = None;
         }
+        let warm = seat.worker.is_some();
         // Kept on the seat until it has exited, even if this wait is abandoned.
         if seat.worker.is_none()
             && let Some(last) = seat.last.clone()
@@ -255,8 +348,11 @@ impl Held<'_> {
             }
             seat.last = None;
         }
-        empty_store(&seat.store).map_err(internal)?;
+        if !warm || pool.prune(&seat.store).is_err() {
+            empty_store(&seat.store).map_err(internal)?;
+        }
         fs::create_dir_all(seat.store.join("objects")).map_err(internal)?;
+        pool.link_kept(&seat.store)?;
         Ok(seat.store.clone())
     }
 
@@ -320,11 +416,48 @@ impl Held<'_> {
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         if let Some(seat) = self.seat.take() {
-            // Between jobs a store holds nothing. A worker killed mid-job may
-            // still be writing; the next `prepare` waits for it and empties again.
-            let _ = fs::remove_dir_all(&seat.store);
+            // Between jobs a store holds only its kept links, and nothing once
+            // its worker is lost. A worker killed mid-job may still be writing;
+            // the next `prepare` waits for it and empties the store again.
+            if seat.worker.is_none() || self.pool.prune(&seat.store).is_err() {
+                let _ = fs::remove_dir_all(&seat.store);
+            }
             self.pool.free.lock().unwrap().push(seat);
         }
+    }
+}
+
+/// Hard-links `from` at `to`, unless `to` already is that file: a kept link is
+/// never made again, so the file's ctime does not change. Never copies.
+pub(crate) fn keep_or_link(from: &Path, to: &Path) -> Result<(), ApiError> {
+    if same_file(from, to) {
+        return Ok(());
+    }
+    crate::link_strict(from, to).map_err(|e| match e.code {
+        "link_crosses_devices" => bad("unavailable", e.message),
+        _ => e,
+    })
+}
+
+/// Whether `link` is a regular file sharing `original`'s inode.
+fn same_file(original: &Path, link: &Path) -> bool {
+    match (fs::symlink_metadata(original), fs::symlink_metadata(link)) {
+        (Ok(a), Ok(b)) => {
+            a.file_type().is_file()
+                && b.file_type().is_file()
+                && a.dev() == b.dev()
+                && a.ino() == b.ino()
+        }
+        _ => false,
+    }
+}
+
+/// Removes a file, link or directory tree, without following links.
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
     }
 }
 

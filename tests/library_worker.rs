@@ -786,6 +786,162 @@ async fn library_jobs_reuse_one_store_per_worker() {
     stop(workers);
 }
 
+// ---- resident links kept between jobs ----
+
+/// The paths the fake listed under its `list_path`, sorted.
+fn listed(snapshot: &Value) -> Vec<String> {
+    let message = snapshot["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["message"].as_str())
+        .find_map(|m| m.strip_prefix("list:"))
+        .unwrap_or_else(|| panic!("no list event in {snapshot}"))
+        .to_owned();
+    let mut paths: Vec<String> = message
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Inode and ctime (seconds, nanoseconds) of `path`.
+fn identity(path: &Path) -> (u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+
+#[tokio::test]
+async fn resident_links_survive_between_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, asset) = resident_config(dir.path(), b"pretend this is a model");
+    let host = open(config).unwrap();
+    let workers = host.start_workers();
+    let sha = asset["sha256"].as_str().unwrap();
+    let model = dir.path().join("store/objects").join(sha);
+    let seat = dir.path().join("data/attempts/fake-worker-0");
+    let link = seat.join("objects").join(sha);
+    let input = upload(&host, b"the first job's input").await;
+    // The first job has an input linked and writes an output of its own.
+    let output = reference(b"overwritten in place", "application/octet-stream");
+    let out_sha = output["sha256"].as_str().unwrap();
+    let payload = json!({"write_path":format!("objects/{out_sha}"),"emit_sha":out_sha,
+        "emit_len":output["byte_length"],"emit_media":output["media_type"]});
+    let (status, body) = submit_request(
+        &host,
+        "first",
+        request(payload, &[&input, &asset], &[&asset]),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let first = settled(&host, "first", Duration::from_secs(20)).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let before = identity(&link);
+    assert_eq!(
+        before.0,
+        inode(&model),
+        "the kept link is not the model file"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let payload = json!({"mode":"inode","inode_path":format!("objects/{sha}"),"list_path":"."});
+    let (status, body) =
+        submit_request(&host, "second", request(payload, &[&asset], &[&asset])).await;
+    assert_eq!(status, 200, "{body}");
+    let second = settled(&host, "second", Duration::from_secs(20)).await;
+    assert_eq!(second["state"], "completed", "{second}");
+    assert_eq!(seen_inode(&second), inode(&model));
+    // The first job's input and output are gone; only the resident link stayed.
+    assert_eq!(
+        listed(&second),
+        ["objects".to_owned(), format!("objects/{sha}")]
+    );
+    assert_eq!(identity(&link), before, "the resident link was made again");
+    assert_eq!(calls(&second), 2);
+    stop(workers);
+}
+
+#[tokio::test]
+async fn non_resident_files_never_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, asset) = resident_config(dir.path(), b"pretend this is a model");
+    let host = open(config).unwrap();
+    let workers = host.start_workers();
+    let sha = asset["sha256"].as_str().unwrap();
+    let model = dir.path().join("store/objects").join(sha);
+    // The first job plants a file in objects/, stages engine-work/, and swaps
+    // the resident link for a copy of its own.
+    let payload = json!({"write_path":"objects/planted","stage_dir":"engine-work",
+        "rewrite_path":format!("objects/{sha}")});
+    let (status, body) = submit_request(&host, "first", request(payload, &[], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let first = settled(&host, "first", Duration::from_secs(20)).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let payload = json!({"mode":"inode","inode_path":format!("objects/{sha}"),"list_path":"."});
+    let (status, body) = submit_request(&host, "second", request(payload, &[], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let second = settled(&host, "second", Duration::from_secs(20)).await;
+    assert_eq!(second["state"], "completed", "{second}");
+    assert_eq!(
+        listed(&second),
+        ["objects".to_owned(), format!("objects/{sha}")]
+    );
+    assert_eq!(
+        seen_inode(&second),
+        inode(&model),
+        "the swapped link was kept"
+    );
+    assert_eq!(calls(&second), 2, "the worker did not stay warm");
+    stop(workers);
+}
+
+#[tokio::test]
+async fn dead_worker_empties_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, asset) = resident_config(dir.path(), b"pretend this is a model");
+    let host = open(config).unwrap();
+    let workers = host.start_workers();
+    let sha = asset["sha256"].as_str().unwrap();
+    let model = dir.path().join("store/objects").join(sha);
+    let seat = dir.path().join("data/attempts/fake-worker-0");
+    submit(&host, "warm", "ok").await;
+    let warm = settled(&host, "warm", Duration::from_secs(20)).await;
+    assert_eq!(warm["state"], "completed", "{warm}");
+    submit(&host, "crash", "crash").await;
+    let crashed = settled(&host, "crash", Duration::from_secs(20)).await;
+    assert_eq!(crashed["state"], "failed", "{crashed}");
+    // What the dead worker's seat could still hold: a resident link that would
+    // pass for a kept one, and files of its own.
+    std::fs::create_dir_all(seat.join("objects")).unwrap();
+    let link = seat.join("objects").join(sha);
+    if !link.exists() {
+        std::fs::hard_link(&model, &link).unwrap();
+    }
+    std::fs::write(seat.join("objects/planted"), b"x").unwrap();
+    std::fs::write(seat.join("stray"), b"x").unwrap();
+    let before = identity(&link);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let payload = json!({"mode":"inode","inode_path":format!("objects/{sha}"),"list_path":"."});
+    let (status, body) = submit_request(&host, "after", request(payload, &[], &[])).await;
+    assert_eq!(status, 200, "{body}");
+    let after = settled(&host, "after", Duration::from_secs(20)).await;
+    assert_eq!(after["state"], "completed", "{after}");
+    assert_eq!(calls(&after), 1, "the dead worker was reused");
+    assert_eq!(
+        listed(&after),
+        ["objects".to_owned(), format!("objects/{sha}")]
+    );
+    assert_eq!(seen_inode(&after), inode(&model));
+    assert_ne!(
+        identity(&link),
+        before,
+        "the dead worker's resident link was kept"
+    );
+    stop(workers);
+}
+
 #[test]
 fn command_only_config_opens_with_a_new_relative_data_dir() {
     let dir = tempfile::tempdir().unwrap();
