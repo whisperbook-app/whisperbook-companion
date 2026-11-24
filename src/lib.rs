@@ -352,6 +352,28 @@ fn migrate_execution_keys(db: &mut Connection, data_dir: &std::path::Path) -> Re
     }
     Ok(())
 }
+/// Adds each grant's origin, `uploaded` (1 when a `PUT /v1/artifacts` created
+/// it), to a ledger made before 0.2.5. Grants that existed before are marked
+/// 0: the ledger cannot tell which were uploaded (events are trimmed and nested
+/// outputs never appear in results), and counting outputs is what the storage
+/// limit must not do. Idempotent; one transaction.
+fn migrate_grant_origin(db: &mut Connection) -> Result<(), ApiError> {
+    let tx = db.transaction().map_err(internal)?;
+    let has_origin = {
+        let mut stmt = tx.prepare("PRAGMA table_info(grants)").map_err(internal)?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        names.iter().any(|n| n == "uploaded")
+    };
+    if !has_origin {
+        tx.execute_batch("ALTER TABLE grants ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0;")
+            .map_err(internal)?;
+    }
+    tx.commit().map_err(internal)
+}
 fn missing() -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
@@ -837,7 +859,7 @@ impl Host {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS artifacts (hash TEXT PRIMARY KEY, reference TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS grants (client TEXT, book TEXT, hash TEXT, PRIMARY KEY(client,book,hash));
+        CREATE TABLE IF NOT EXISTS grants (client TEXT, book TEXT, hash TEXT, uploaded INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(client,book,hash));
         CREATE TABLE IF NOT EXISTS executions (id TEXT PRIMARY KEY, client TEXT NOT NULL, book TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 0, fence INTEGER NOT NULL DEFAULT 0, lease INTEGER NOT NULL DEFAULT 0, next_sequence INTEGER NOT NULL DEFAULT 0, attempt_next_sequence INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT);
         CREATE TABLE IF NOT EXISTS events (execution TEXT, sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(execution,sequence));
         CREATE TABLE IF NOT EXISTS commands (execution TEXT, command_id TEXT, request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(execution,command_id));
@@ -856,6 +878,7 @@ impl Host {
             db.execute_batch("ALTER TABLE executions ADD COLUMN attempt_next_sequence INTEGER NOT NULL DEFAULT 0; UPDATE executions SET attempt_next_sequence=COALESCE((SELECT MAX(CAST(json_extract(event,'$.sequence') AS INTEGER))+1 FROM events WHERE execution=executions.id AND json_extract(event,'$.attempt_id')=executions.id||'-attempt-'||MAX(executions.attempt,1)),0);")?;
         }
         migrate_execution_keys(&mut db, &config.data_dir)?;
+        migrate_grant_origin(&mut db)?;
         let host = Self {
             inner: Arc::new(Inner {
                 config,
@@ -1684,7 +1707,7 @@ async fn capabilities(
         features.push("client_books");
     }
     Ok(Json(
-        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes},"features":features}),
+        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes,"max_books_per_client":host.inner.config.max_books_per_client,"max_bytes_per_client":host.inner.config.max_bytes_per_client},"features":features}),
     ))
 }
 #[derive(Deserialize)]
@@ -1726,22 +1749,33 @@ async fn put_artifact(
     let mut db = host.inner.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
     host.book_scope_db(&tx, &client, &q.book_id)?;
-    // The quota covers only books the client created; configured books keep
-    // their unlimited behaviour.
+    // The limit covers only books the client created (configured books keep
+    // their unlimited behaviour), and only the distinct objects the client
+    // uploaded into them: job outputs never count. A grant keeps the origin it
+    // was made with, so re-sending an output's bytes does not make it count.
     let created_book = !client.book_ids.contains(&q.book_id);
-    let held: bool = tx
+    let granted_here = tx
         .query_row(
-            "SELECT 1 FROM grants g WHERE g.client=?1 AND g.hash=?2 AND g.book IN (SELECT book FROM client_books WHERE client=?1)",
+            "SELECT 1 FROM grants WHERE client=? AND book=? AND hash=?",
+            params![client.client_id, q.book_id, reference.sha256],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(internal)?
+        .is_some();
+    let counted = tx
+        .query_row(
+            "SELECT 1 FROM grants g WHERE g.client=?1 AND g.hash=?2 AND g.uploaded=1 AND g.book IN (SELECT book FROM client_books WHERE client=?1)",
             params![client.client_id, reference.sha256],
             |_| Ok(()),
         )
         .optional()
         .map_err(internal)?
         .is_some();
-    if created_book && !held {
+    if created_book && !granted_here && !counted {
         let used: u64 = tx
             .query_row(
-                "SELECT COALESCE(SUM(json_extract(a.reference,'$.byte_length')),0) FROM artifacts a WHERE a.hash IN (SELECT g.hash FROM grants g WHERE g.client=?1 AND g.book IN (SELECT book FROM client_books WHERE client=?1))",
+                "SELECT COALESCE(SUM(json_extract(a.reference,'$.byte_length')),0) FROM artifacts a WHERE a.hash IN (SELECT g.hash FROM grants g WHERE g.client=?1 AND g.uploaded=1 AND g.book IN (SELECT book FROM client_books WHERE client=?1))",
                 [&client.client_id],
                 |r| r.get(0),
             )
@@ -1781,7 +1815,7 @@ async fn put_artifact(
         .map_err(internal)?;
     }
     tx.execute(
-        "INSERT OR IGNORE INTO grants VALUES(?,?,?)",
+        "INSERT OR IGNORE INTO grants(client,book,hash,uploaded) VALUES(?,?,?,1)",
         params![client.client_id, q.book_id, reference.sha256],
     )
     .map_err(internal)?;
@@ -3086,7 +3120,7 @@ impl Host {
         context
             .db
             .execute(
-                "INSERT OR IGNORE INTO grants VALUES(?,?,?)",
+                "INSERT OR IGNORE INTO grants(client,book,hash) VALUES(?,?,?)",
                 params![context.claim.client, context.claim.book, reference.sha256],
             )
             .map_err(internal)?;

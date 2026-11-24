@@ -690,7 +690,7 @@ fn full_reference_and_transitive_grants_are_required() {
             .unwrap();
         }
         db.execute(
-            "INSERT INTO grants VALUES('alice','book-a',?)",
+            "INSERT INTO grants(client,book,hash) VALUES('alice','book-a',?)",
             [&source.sha256],
         )
         .unwrap();
@@ -730,7 +730,7 @@ fn full_reference_and_transitive_grants_are_required() {
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO grants VALUES('alice','book-a',?)",
+            "INSERT INTO grants(client,book,hash) VALUES('alice','book-a',?)",
             [&text.sha256],
         )
         .unwrap();
@@ -1778,4 +1778,72 @@ async fn schema_version_zero_is_refused() {
     let done = run_json_out(&host, "zero-out", json!([]), 0, 0).await;
     assert_eq!(done["state"], "failed", "{done}");
     assert_eq!(done["error"]["code"], "integrity_failure", "{done}");
+}
+// ---- storage limit: only uploaded bytes count ----
+#[tokio::test]
+async fn outputs_do_not_count_toward_the_storage_limit() {
+    let (_dir, host) = fixture_with(json!({"client_books":true,"max_bytes_per_client":4}));
+    let (_, caps) = call(&host, "GET", "/v1/capabilities", Some(ALICE), Value::Null).await;
+    assert_eq!(caps["limits"]["max_bytes_per_client"], 4, "{caps}");
+    assert_eq!(caps["limits"]["max_books_per_client"], 64, "{caps}");
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    // A job in the book produces "hello": 5 bytes, past the limit.
+    host.submit_for(&client(&host), sub("out", "mine", "output"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.execute(claim).await.unwrap();
+    assert_eq!(current(&host, "out")["snapshot"]["state"], "completed");
+    assert_eq!(fetch(&host, ALICE, "mine", b"hello").await, StatusCode::OK);
+    // Uploads still have the whole limit.
+    assert_eq!(put(&host, ALICE, "mine", b"abcd").await, StatusCode::OK);
+    // Re-sending the job's output keeps it an output: it does not count.
+    assert_eq!(put(&host, ALICE, "mine", b"hello").await, StatusCode::OK);
+    // Past the limit, uploads are still refused.
+    assert_eq!(put(&host, ALICE, "mine", b"e").await, StatusCode::CONFLICT);
+}
+#[tokio::test]
+async fn legacy_grants_gain_an_origin_without_loss() {
+    let (dir, host) = fixture_with(json!({"client_books":true,"max_bytes_per_client":12}));
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    assert_eq!(
+        put(&host, ALICE, "mine", b"0123456789").await,
+        StatusCode::OK
+    );
+    let config = host.inner.config.clone();
+    drop(host);
+    let ledger = dir.path().join("data/ledger.sqlite3");
+    // A 0.2.4 ledger: grants without an origin.
+    Connection::open(&ledger)
+        .unwrap()
+        .execute_batch("ALTER TABLE grants DROP COLUMN uploaded")
+        .unwrap();
+    for _ in 0..2 {
+        let host = Host::open(config.clone()).unwrap();
+        assert_eq!(count(&host, "SELECT COUNT(*) FROM grants"), 1);
+        assert_eq!(
+            count(&host, "SELECT COUNT(*) FROM grants WHERE uploaded=0"),
+            1
+        );
+        assert_eq!(
+            fetch(&host, ALICE, "mine", b"0123456789").await,
+            StatusCode::OK
+        );
+    }
+    let host = Host::open(config.clone()).unwrap();
+    // Legacy grants count as not uploaded; new uploads count.
+    assert_eq!(
+        put(&host, ALICE, "mine", b"abcdefghij").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put(&host, ALICE, "mine", b"xyz").await,
+        StatusCode::CONFLICT
+    );
+    drop(host);
+    // Going back to 0.2.4 needs only the column dropped.
+    let db = Connection::open(&ledger).unwrap();
+    db.execute_batch(
+        "ALTER TABLE grants DROP COLUMN uploaded; INSERT INTO grants VALUES('alice','mine','x')",
+    )
+    .unwrap();
 }
