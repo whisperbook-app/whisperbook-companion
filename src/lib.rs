@@ -1654,6 +1654,7 @@ async fn capabilities(
         "library_workers",
         "resident_model_assets",
         "invites",
+        "required_features",
     ];
     if host.inner.config.client_books {
         features.push("client_books");
@@ -1903,10 +1904,13 @@ fn validate_request(request: &Value) -> Result<(Vec<ArtifactRef>, String, String
     let features = request["required_features"]
         .as_array()
         .ok_or_else(|| bad("invalid_request", "required_features must be an array"))?;
-    if !features.is_empty() {
+    if features
+        .iter()
+        .any(|f| f.as_str().is_none_or(str::is_empty))
+    {
         return Err(bad(
-            "unsupported",
-            "This host does not negotiate processor required_features; no fallback is allowed",
+            "invalid_request",
+            "required_features must be non-empty strings",
         ));
     }
     let refs: Vec<ArtifactRef> = serde_json::from_value(request["input_artifacts"].clone())
@@ -1976,6 +1980,57 @@ async fn submit(
     host.submit_for(&client, request).map(Json)
 }
 impl Host {
+    /// A required feature is accepted only when the module's held `describe` document
+    /// advertises it for this operation, on the operation entry or on the matching
+    /// profile entry (`profile_id` + `adapter_version`). A matching entry that lists
+    /// `features` without it withdraws the operation's claim. With no document held,
+    /// or no matching profile entry, every feature is refused.
+    fn check_required_features(&self, request: &Value, module: &Module) -> Result<(), ApiError> {
+        let Some(required) = request["required_features"].as_array() else {
+            return Ok(());
+        };
+        if required.is_empty() {
+            return Ok(());
+        }
+        let held = self.inner.capabilities.lock().unwrap();
+        let operation = held
+            .iter()
+            .find(|m| m["adapter_id"] == module.adapter_id.as_str())
+            .and_then(|m| m["description"]["operations"].as_array())
+            .and_then(|ops| {
+                ops.iter()
+                    .find(|op| op["operation_id"] == request["operation_id"])
+            });
+        let profile = &request["execution_profile"];
+        let entry = operation
+            .and_then(|op| op["profiles"].as_array())
+            .and_then(|list| {
+                list.iter().find(|p| {
+                    p["profile_id"] == profile["profile_id"]
+                        && p["adapter_version"] == profile["adapter_version"]
+                })
+            });
+        let lists = |node: Option<&Value>, feature: &str| {
+            node.and_then(|n| n["features"].as_array())
+                .is_some_and(|l| l.iter().any(|f| f == feature))
+        };
+        for feature in required.iter().filter_map(Value::as_str) {
+            let on_entry = lists(entry, feature);
+            let entry_withdraws = entry.is_some_and(|e| e["features"].is_array()) && !on_entry;
+            let honoured =
+                entry.is_some() && !entry_withdraws && (on_entry || lists(operation, feature));
+            if !honoured {
+                return Err(bad(
+                    "unsupported",
+                    format!(
+                        "Required feature {feature} is not advertised by {} for this operation and profile; no fallback is allowed",
+                        module.adapter_id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
     fn submit_for(&self, client: &Client, request: SubmitRequest) -> Result<Value, ApiError> {
         self.book_scope(client, &request.book_id)?;
         if request.execution_id.is_empty() || request.execution_id.len() > 256 {
@@ -2003,6 +2058,7 @@ impl Host {
                 "Adapter version does not match installed module; no fallback",
             ));
         }
+        self.check_required_features(&request.request, module)?;
         let canonical = String::from_utf8(canonical(&request.request)?).map_err(internal)?;
         let key = exec_key(&client.client_id, &request.execution_id);
         let mut db = self.inner.db.lock().unwrap();

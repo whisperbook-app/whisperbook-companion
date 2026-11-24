@@ -1494,3 +1494,59 @@ fn invite_certificate_follows_what_serve_will_present() {
         .unwrap();
     assert_eq!(before, after);
 }
+fn describe_with(op_features: Value, profile_features: Option<Value>) -> Vec<Value> {
+    let mut profile = json!({"profile_id":"default","adapter_id":"test","adapter_version":"0.1.0","model_assets":[],"settings":{}});
+    if let Some(f) = profile_features {
+        profile["features"] = f;
+    }
+    vec![
+        json!({"adapter_id":"test","adapter_version":"0.1.0","allowed_operations":["document.capture"],"description":{"wire_version":"1.2.0","adapter_id":"test","adapter_version":"0.1.0","diagnostic":false,"operations":[{"operation_id":"document.capture","operation_versions":[1],"features":op_features,"profiles":[profile]}]}}),
+    ]
+}
+fn featured(features: &[&str]) -> SubmitRequest {
+    let mut s = submission("feat", "ok");
+    s.request["required_features"] = json!(features);
+    s
+}
+#[tokio::test]
+async fn advertised_required_feature_is_accepted() {
+    let (_dir, host) = fixture();
+    *host.inner.capabilities.lock().unwrap() = describe_with(json!(["genders.v1"]), None);
+    host.submit_for(&client(&host), featured(&["genders.v1"]))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    assert_eq!(claim.request["required_features"], json!(["genders.v1"]));
+    host.execute(claim).await.unwrap();
+    assert_eq!(current(&host, "feat")["snapshot"]["state"], "completed");
+    // The profile entry may also be the one listing it; an entry that lists features
+    // without it withdraws the operation's claim.
+    *host.inner.capabilities.lock().unwrap() =
+        describe_with(json!([]), Some(json!(["genders.v1"])));
+    host.submit_for(&client(&host), featured(&["genders.v1"]))
+        .unwrap();
+    *host.inner.capabilities.lock().unwrap() =
+        describe_with(json!(["genders.v1"]), Some(json!(["other.v1"])));
+    let e = host
+        .submit_for(&client(&host), featured(&["genders.v1", "x"]))
+        .unwrap_err();
+    assert_eq!(e.code, "unsupported");
+}
+#[test]
+fn unadvertised_required_feature_is_refused() {
+    let (_dir, host) = fixture();
+    *host.inner.capabilities.lock().unwrap() = describe_with(json!(["genders.v1"]), None);
+    let e = host
+        .submit_for(&client(&host), featured(&["genders.v1", "other.v1"]))
+        .unwrap_err();
+    assert_eq!(e.code, "unsupported");
+    assert!(e.message.contains("other.v1"), "{}", e.message);
+}
+#[test]
+fn required_features_fail_closed_without_description() {
+    let (_dir, host) = fixture();
+    let e = host
+        .submit_for(&client(&host), featured(&["genders.v1"]))
+        .unwrap_err();
+    assert_eq!(e.code, "unsupported");
+    assert!(e.message.contains("genders.v1"), "{}", e.message);
+}

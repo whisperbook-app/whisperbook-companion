@@ -1,6 +1,6 @@
 # Whisperbook Companion
 
-Private HTTPS job host for independently released Whisperbook processor CLIs. Version 0.2.0. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
+Private HTTPS job host for independently released Whisperbook processor CLIs. Version 0.2.1. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
 
 ## Run
 
@@ -29,7 +29,7 @@ Example startup-owned configuration (replace executable paths and tokens):
 }
 ```
 
-All module paths must be existing absolute paths. The configured executable/arguments allowlist is never accepted in a request. Each binary must support `describe` (one JSON document) and `execute --store PATH` (one JSON Invocation on stdin; NDJSON events on stdout; diagnostics on stderr). Descriptions are checked on startup; module failure stops startup. Actual feature/model support remains the exact processor's responsibility: adapter IDs/versions must match, no features or adapters are silently substituted, and nonempty `required_features` are rejected until this host negotiates them.
+All module paths must be existing absolute paths. The configured executable/arguments allowlist is never accepted in a request. Each binary must support `describe` (one JSON document) and `execute --store PATH` (one JSON Invocation on stdin; NDJSON events on stdout; diagnostics on stderr). Descriptions are checked on startup; module failure stops startup. Actual feature/model support remains the exact processor's responsibility: adapter IDs/versions must match, no features or adapters are silently substituted, and nonempty `required_features` are accepted only when the module's `describe` document advertises every one for the operation (operation entry or matching profile entry); anything else is refused as `unsupported`, and with no description held all are refused.
 
 HTTPS is the default. Set both `tls_cert` and `tls_key` to use a provisioned PEM certificate/key. Without them, the host persists a development self-signed certificate for localhost/127.0.0.1 plus any `dev_cert_names` and prints its **DER certificate SHA-256** fingerprint to stderr. Verify the fingerprint out of band before pairing and pin that certificate. Never transmit the pairing/bearer token to an unverified server. Phone connections require an appropriate provisioned certificate or explicit fingerprint pinning. Native UI/Android Keystore handling is outside this host.
 
