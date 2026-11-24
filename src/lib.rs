@@ -307,6 +307,15 @@ fn migrate_execution_keys(db: &mut Connection, data_dir: &std::path::Path) -> Re
         .collect::<Result<Vec<_>, _>>()
         .map_err(internal)?
     };
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    for (old, client, _) in &rows {
+        if let Some(other) = seen.insert(exec_key(client, old), client) {
+            return Err(internal(format!(
+                "cannot namespace execution IDs: clients '{other}' and '{client}' would share the key '{}'; re-pair or rename one of them",
+                exec_key(client, old)
+            )));
+        }
+    }
     let mut renames = vec![];
     for (old, client, _) in &rows {
         let new = exec_key(client, old);
@@ -396,9 +405,12 @@ fn valid_book_id(id: &str) -> bool {
 fn exec_key(client: &str, execution_id: &str) -> String {
     format!("{client}/{execution_id}")
 }
-/// The execution ID the client chose, from a ledger key. Client IDs hold no `/`.
-fn public_id(key: &str) -> &str {
-    key.split_once('/').map_or(key, |(_, id)| id)
+/// The execution ID the client chose, from its ledger key: the key minus the
+/// owner's `{client}/` prefix (legacy paired client IDs may themselves hold `/`).
+fn public_id<'a>(client: &str, key: &'a str) -> &'a str {
+    key.strip_prefix(client)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(key)
 }
 fn nearest_device(path: &std::path::Path) -> std::io::Result<u64> {
     let mut path = if path.as_os_str().is_empty() {
@@ -779,20 +791,27 @@ impl Host {
         let tx = db.transaction().map_err(internal)?;
         let ids = {
             let mut stmt = tx
-                .prepare("SELECT id,attempt FROM executions WHERE status='running'")
+                .prepare("SELECT id,attempt,client FROM executions WHERE status='running'")
                 .map_err(internal)?;
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
-                .map_err(internal)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(internal)?
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?
         };
-        for (id, attempt) in ids {
+        for (id, attempt, owner) in ids {
+            let public = public_id(&owner, &id).to_string();
             let error = json!({"code":"unavailable","message":"Worker lost: host restarted while attempt was running; explicit retry required","retryable":true});
             tx.execute("UPDATE executions SET status='worker_lost',revision=revision+1,fence=fence+1,lease=0,error=? WHERE id=?",params![error.to_string(),id]).map_err(internal)?;
             append_event(
                 &tx,
                 &id,
-                json!({"execution_id":public_id(&id),"attempt_id":format!("{}-attempt-{attempt}",public_id(&id)),"type":"failed","error":error}),
+                json!({"execution_id":public,"attempt_id":format!("{public}-attempt-{attempt}"),"type":"failed","error":error}),
                 self.inner.config.retained_events,
             )?;
         }
@@ -1229,10 +1248,14 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
         .pairing_token
         .as_ref()
         .ok_or_else(forbidden)?;
-    if !constant_eq(expected.as_bytes(), request.pairing_token.as_bytes())
-        || !valid_client_id(&request.client_id)
-    {
+    if !constant_eq(expected.as_bytes(), request.pairing_token.as_bytes()) {
         return Err(forbidden());
+    }
+    if !valid_client_id(&request.client_id) {
+        return Err(bad(
+            "invalid_client_id",
+            "client_id must be 1..64 characters from [A-Za-z0-9._-]",
+        ));
     }
     let token = format!(
         "{}{}",
@@ -1372,11 +1395,31 @@ impl Host {
             .map_err(internal)?;
             let error =
                 json!({"code":"cancelled","message":"The book is being deleted","retryable":false});
-            tx.execute(
-                "UPDATE executions SET status='cancelled',revision=revision+1,fence=fence+1,lease=0,error=? WHERE client=? AND book=? AND status='queued'",
-                params![error.to_string(), client.client_id, book],
-            )
-            .map_err(internal)?;
+            let queued = {
+                let mut stmt = tx
+                    .prepare("SELECT id,attempt FROM executions WHERE client=? AND book=? AND status='queued'")
+                    .map_err(internal)?;
+                stmt.query_map(params![client.client_id, book], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+                })
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?
+            };
+            for (id, attempt) in queued {
+                let public = public_id(&client.client_id, &id).to_string();
+                tx.execute(
+                    "UPDATE executions SET status='cancelled',revision=revision+1,fence=fence+1,lease=0,error=? WHERE id=?",
+                    params![error.to_string(), id],
+                )
+                .map_err(internal)?;
+                append_event(
+                    &tx,
+                    &id,
+                    json!({"execution_id":public,"attempt_id":format!("{public}-attempt-{}",attempt.max(1)),"type":"cancelled","error":error}),
+                    self.inner.config.retained_events,
+                )?;
+            }
             tx.commit().map_err(internal)?;
         }
         self.settle_deleting();
@@ -1437,19 +1480,22 @@ async fn put_artifact(
     let mut db = host.inner.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
     host.book_scope_db(&tx, &client, &q.book_id)?;
+    // The quota covers only books the client created; configured books keep
+    // their unlimited behaviour.
+    let created_book = !client.book_ids.contains(&q.book_id);
     let held: bool = tx
         .query_row(
-            "SELECT 1 FROM grants WHERE client=? AND hash=?",
+            "SELECT 1 FROM grants g WHERE g.client=?1 AND g.hash=?2 AND g.book IN (SELECT book FROM client_books WHERE client=?1)",
             params![client.client_id, reference.sha256],
             |_| Ok(()),
         )
         .optional()
         .map_err(internal)?
         .is_some();
-    if !held {
+    if created_book && !held {
         let used: u64 = tx
             .query_row(
-                "SELECT COALESCE(SUM(json_extract(a.reference,'$.byte_length')),0) FROM artifacts a WHERE a.hash IN (SELECT hash FROM grants WHERE client=?)",
+                "SELECT COALESCE(SUM(json_extract(a.reference,'$.byte_length')),0) FROM artifacts a WHERE a.hash IN (SELECT g.hash FROM grants g WHERE g.client=?1 AND g.book IN (SELECT book FROM client_books WHERE client=?1))",
                 [&client.client_id],
                 |r| r.get(0),
             )
@@ -1798,9 +1844,11 @@ impl Host {
 fn assert_owner(db: &Connection, client: &Client, id: &str) -> Result<String, ApiError> {
     let key = exec_key(&client.client_id, id);
     let book: Option<String> = db
-        .query_row("SELECT book FROM executions WHERE id=?", [&key], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT book FROM executions WHERE id=? AND client=?",
+            params![key, client.client_id],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(internal)?;
     let Some(book) = book else {
@@ -1843,7 +1891,12 @@ fn execution_envelope(
         .into_iter()
         .map(dbjson)
         .collect::<Vec<_>>();
-    let public = public_id(id);
+    let owner: String = db
+        .query_row("SELECT client FROM executions WHERE id=?", [id], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?;
+    let public = public_id(&owner, id);
     let mut snapshot = json!({"execution_id":public,"request_digest":digest(request.as_bytes()),"state":if status=="worker_lost"{"failed"}else{&status},"last_sequence":attempt_sequence as i64-1,"fence":fence,"events":events});
     if attempt > 0 {
         snapshot["attempt_id"] = json!(format!("{public}-attempt-{attempt}"));
@@ -2062,7 +2115,26 @@ impl Host {
             return Ok(None);
         };
         let attempt = attempt + 1;
-        let fence = fence + 1;
+        // Fences are host-wide and never reused, so an attempt of a deleted and
+        // re-created key can never be mistaken for a new one.
+        let drawn: u64 = tx
+            .query_row(
+                "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='fence_counter'),0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        let highest: u64 = tx
+            .query_row("SELECT COALESCE(MAX(fence),0) FROM executions", [], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        let fence = drawn.max(highest).max(fence) + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO metadata VALUES('fence_counter',?)",
+            [fence.to_string()],
+        )
+        .map_err(internal)?;
         tx.execute("UPDATE executions SET status='running',revision=revision+1,attempt_next_sequence=0,attempt=?,fence=?,lease=? WHERE id=?",params![attempt,fence,now()+self.inner.config.lease_seconds,id]).map_err(internal)?;
         tx.commit().map_err(internal)?;
         Ok(Some(Claim {
@@ -2100,15 +2172,15 @@ impl Host {
     ) -> Result<(), ApiError> {
         let mut db = self.inner.db.lock().unwrap();
         let tx = db.transaction().map_err(internal)?;
-        let attempt: Option<u32> = tx
+        let attempt: Option<(u32, String)> = tx
             .query_row(
-                "SELECT attempt FROM executions WHERE id=? AND fence=? AND status='running'",
+                "SELECT attempt,client FROM executions WHERE id=? AND fence=? AND status='running'",
                 params![id, fence],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some(attempt) = attempt else {
+        let Some((attempt, owner)) = attempt else {
             return Ok(());
         };
         let error = json!({"code":portable_error(code),"message":message,"retryable":retryable});
@@ -2128,7 +2200,7 @@ impl Host {
         append_event(
             &tx,
             id,
-            json!({"execution_id":public_id(id),"attempt_id":format!("{}-attempt-{attempt}",public_id(id)),"type":"failed","error":error}),
+            json!({"execution_id":public_id(&owner, id),"attempt_id":format!("{}-attempt-{attempt}",public_id(&owner, id)),"type":"failed","error":error}),
             self.inner.config.retained_events,
         )?;
         tx.commit().map_err(internal)
@@ -2136,7 +2208,7 @@ impl Host {
 }
 impl Claim {
     fn public(&self) -> &str {
-        public_id(&self.id)
+        public_id(&self.client, &self.id)
     }
 }
 struct Claim {

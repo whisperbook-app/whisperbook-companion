@@ -1140,3 +1140,142 @@ fn old_execution_ids_survive_migration() {
     assert_eq!(again["snapshot"]["execution_id"], "legacy/x");
     assert_eq!(again["snapshot"]["state"], "cancelled");
 }
+
+#[tokio::test]
+async fn fences_are_never_reused_after_delete_and_recreate() {
+    let (_dir, host) = fixture_with(books_on());
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    host.submit_for(&client(&host), sub("e", "mine", "ok"))
+        .unwrap();
+    let old = host.claim_next().unwrap().unwrap();
+    host.control_for(
+        &client(&host),
+        "e",
+        ControlRequest {
+            command_id: "c".into(),
+            expected_revision: 1,
+            action: "cancel".into(),
+        },
+    )
+    .unwrap();
+    let (_, body) = call(&host, "DELETE", "/v1/books/mine", Some(ALICE), Value::Null).await;
+    assert_eq!(body["state"], "deleted");
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    host.submit_for(&client(&host), sub("e", "mine", "ok"))
+        .unwrap();
+    let new = host.claim_next().unwrap().unwrap();
+    assert_eq!(new.id, old.id);
+    assert!(new.fence > old.fence);
+    assert!(!host.renew(&old.id, old.fence).unwrap());
+    let dir = |c: &Claim| format!("{}-{}", digest(c.id.as_bytes()), c.fence);
+    assert_ne!(dir(&old), dir(&new));
+    assert!(host.renew(&new.id, new.fence).unwrap());
+}
+
+#[tokio::test]
+async fn quota_covers_only_client_created_books() {
+    let (_dir, host) = fixture_with(json!({"client_books":true,"max_bytes_per_client":10}));
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"well over ten bytes").await,
+        StatusCode::OK
+    );
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    assert_eq!(
+        put(&host, ALICE, "mine", b"well over ten bytes").await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(put(&host, ALICE, "mine", b"123456").await, StatusCode::OK);
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"another configured upload").await,
+        StatusCode::OK
+    );
+}
+
+#[test]
+fn legacy_slash_client_ids_cannot_collide() {
+    assert_eq!(public_id("p", "p/1/x"), "1/x");
+    assert_eq!(public_id("p/1", "p/1/x"), "x");
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut cfg = config(&data);
+    cfg.clients.push(Client {
+        client_id: "p".into(),
+        token: "p-test-token-1234567890".into(),
+        book_ids: vec!["bp".into()],
+    });
+    std::fs::write(dir.path().join("processor.py"), "").unwrap();
+    let host = Host::open(cfg.clone()).unwrap();
+    let configured = host.inner.config.clients[2].clone();
+    let legacy = Client {
+        client_id: "p/1".into(),
+        token: "legacy-token-1234567890".into(),
+        book_ids: vec!["bl".into()],
+    };
+    let a = host
+        .submit_for(
+            &configured,
+            SubmitRequest {
+                execution_id: "1/x".into(),
+                book_id: "bp".into(),
+                request: request("ok"),
+            },
+        )
+        .unwrap();
+    assert_eq!(a["snapshot"]["execution_id"], "1/x");
+    let err = host
+        .submit_for(
+            &legacy,
+            SubmitRequest {
+                execution_id: "x".into(),
+                book_id: "bl".into(),
+                request: request("ok"),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+    drop(host);
+    {
+        let db = Connection::open(data.join("ledger.sqlite3")).unwrap();
+        db.execute_batch("UPDATE executions SET id='1/x'; DELETE FROM metadata WHERE key='execution_keys'; INSERT INTO executions(id,client,book,request,status) VALUES('x','p/1','bl','{}','queued');").unwrap();
+    }
+    let error = Host::open(cfg).err().unwrap().to_string();
+    assert!(error.contains("'p'") && error.contains("'p/1'"), "{error}");
+}
+
+#[tokio::test]
+async fn delete_cancels_queued_executions_with_a_terminal_event() {
+    let (_dir, host) = fixture_with(books_on());
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    host.submit_for(&client(&host), sub("run", "mine", "slow"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.submit_for(&client(&host), sub("wait", "mine", "ok"))
+        .unwrap();
+    call(&host, "DELETE", "/v1/books/mine", Some(ALICE), Value::Null).await;
+    let value = current(&host, "wait");
+    assert_eq!(value["snapshot"]["state"], "cancelled");
+    let events = value["snapshot"]["events"].as_array().unwrap();
+    assert_eq!(events.last().unwrap()["type"], "cancelled");
+    assert_eq!(events.last().unwrap()["execution_id"], "wait");
+    drop(claim);
+}
+
+#[tokio::test]
+async fn pairing_rejects_an_invalid_client_id_with_400() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with(
+        &dir.path().join("data"),
+        json!({"pairing_token":"pairing-token-123456"}),
+    );
+    let host = Host::open(cfg).unwrap();
+    let (status, body) = call(
+        &host,
+        "POST",
+        "/v1/pair",
+        None,
+        json!({"pairing_token":"pairing-token-123456","client_id":"bad/id"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_client_id");
+}
