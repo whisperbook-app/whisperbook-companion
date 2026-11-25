@@ -72,6 +72,20 @@ pub struct Config {
     /// certificate, so a phone can reach this host by its LAN name or address.
     #[serde(default)]
     pub dev_cert_names: Vec<String>,
+    /// Seconds a finished job and its files are kept when the phone never
+    /// collects it (`DELETE /v1/executions/ID`).
+    #[serde(default = "default_job_retention")]
+    pub job_retention_seconds: u64,
+    /// Seconds an upload that no job uses yet is kept, so it survives until
+    /// the job that needs it is submitted.
+    #[serde(default = "default_upload_grace")]
+    pub upload_grace_seconds: u64,
+}
+fn default_job_retention() -> u64 {
+    24 * 60 * 60
+}
+fn default_upload_grace() -> u64 {
+    10 * 60
 }
 fn default_max_books() -> usize {
     64
@@ -383,6 +397,134 @@ fn migrate_grant_origin(db: &mut Connection) -> Result<(), ApiError> {
             .map_err(internal)?;
     }
     tx.commit().map_err(internal)
+}
+/// Statuses after which a job holds its files only until it is collected or
+/// its retention ends.
+const FINISHED: &str = "('completed','failed','cancelled','worker_lost')";
+/// Adds what retention needs to a ledger made before 0.3.0: each grant's
+/// `granted` time, each execution's `finished` time, and `execution_artifacts`,
+/// the files each execution uses. Every clock starts at the upgrade, so
+/// nothing goes earlier than a fresh ledger would let it. The trigger keeps
+/// `finished` with every status change, wherever it is made. Idempotent.
+fn migrate_retention(db: &mut Connection) -> Result<(), ApiError> {
+    let tx = db.transaction().map_err(internal)?;
+    let columns = |table: &str| -> Result<Vec<String>, ApiError> {
+        let mut stmt = tx
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(internal)?;
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)
+    };
+    let at = now() as i64;
+    if !columns("grants")?.iter().any(|c| c == "granted") {
+        tx.execute_batch("ALTER TABLE grants ADD COLUMN granted INTEGER NOT NULL DEFAULT 0;")
+            .map_err(internal)?;
+        tx.execute("UPDATE grants SET granted=?", [at])
+            .map_err(internal)?;
+    }
+    if !columns("executions")?.iter().any(|c| c == "finished") {
+        tx.execute_batch("ALTER TABLE executions ADD COLUMN finished INTEGER;")
+            .map_err(internal)?;
+        tx.execute(
+            &format!("UPDATE executions SET finished=? WHERE status IN {FINISHED}"),
+            [at],
+        )
+        .map_err(internal)?;
+        let rows: Vec<(String, String, Option<String>)> = {
+            let mut stmt = tx
+                .prepare("SELECT id,request,result FROM executions")
+                .map_err(internal)?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?
+        };
+        for (id, request, result) in rows {
+            let mut hashes = HashSet::new();
+            for text in std::iter::once(request).chain(result) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    referenced_hashes(&v, &mut hashes);
+                }
+            }
+            let events: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT event FROM events WHERE execution=?")
+                    .map_err(internal)?;
+                stmt.query_map([&id], |r| r.get(0))
+                    .map_err(internal)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(internal)?
+            };
+            for event in events {
+                if let Ok(v) = serde_json::from_str::<Value>(&event) {
+                    referenced_hashes(&v, &mut hashes);
+                }
+            }
+            // Outputs whose events were trimmed are still granted to the job's book.
+            for hash in hashes {
+                tx.execute(
+                    "INSERT OR IGNORE INTO execution_artifacts VALUES(?,?)",
+                    params![id, hash],
+                )
+                .map_err(internal)?;
+            }
+        }
+    }
+    tx.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS execution_finished AFTER UPDATE OF status ON executions \
+         WHEN NEW.status IS NOT OLD.status BEGIN \
+         UPDATE executions SET finished=CASE WHEN NEW.status IN {FINISHED} \
+         THEN CAST(strftime('%s','now') AS INTEGER) ELSE NULL END WHERE id=NEW.id; END;"
+    ))
+    .map_err(internal)?;
+    tx.commit().map_err(internal)
+}
+/// Deletes the executions `keys` with their events, commands and file records.
+fn forget_executions(tx: &Connection, keys: &[String]) -> Result<(), ApiError> {
+    for key in keys {
+        for sql in [
+            "DELETE FROM events WHERE execution=?",
+            "DELETE FROM commands WHERE execution=?",
+            "DELETE FROM execution_artifacts WHERE execution=?",
+            "DELETE FROM executions WHERE id=?",
+        ] {
+            tx.execute(sql, [key]).map_err(internal)?;
+        }
+    }
+    Ok(())
+}
+/// Releases every grant granted at or before `cutoff` that no remaining job of
+/// its client and book uses, then every artifact record nothing grants.
+fn release_unused(tx: &Connection, cutoff: u64) -> Result<(), ApiError> {
+    tx.execute(
+        "DELETE FROM grants WHERE granted<=? AND NOT EXISTS (SELECT 1 FROM execution_artifacts a JOIN executions e ON e.id=a.execution WHERE e.client=grants.client AND e.book=grants.book AND a.hash=grants.hash)",
+        [cutoff as i64],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "DELETE FROM artifacts WHERE hash NOT IN (SELECT hash FROM grants)",
+        [],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+/// Every `sha256` of an artifact reference anywhere in `value`.
+fn referenced_hashes(value: &Value, out: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(hash)) = map.get("sha256")
+                && map.contains_key("schema_id")
+                && valid_hash(hash)
+            {
+                out.insert(hash.clone());
+            }
+            map.values().for_each(|v| referenced_hashes(v, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| referenced_hashes(v, out)),
+        _ => {}
+    }
 }
 fn missing() -> ApiError {
     ApiError {
@@ -937,8 +1079,9 @@ impl Host {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS artifacts (hash TEXT PRIMARY KEY, reference TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS grants (client TEXT, book TEXT, hash TEXT, uploaded INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(client,book,hash));
-        CREATE TABLE IF NOT EXISTS executions (id TEXT PRIMARY KEY, client TEXT NOT NULL, book TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 0, fence INTEGER NOT NULL DEFAULT 0, lease INTEGER NOT NULL DEFAULT 0, next_sequence INTEGER NOT NULL DEFAULT 0, attempt_next_sequence INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT);
+        CREATE TABLE IF NOT EXISTS grants (client TEXT, book TEXT, hash TEXT, uploaded INTEGER NOT NULL DEFAULT 0, granted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(client,book,hash));
+        CREATE TABLE IF NOT EXISTS executions (id TEXT PRIMARY KEY, client TEXT NOT NULL, book TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 0, fence INTEGER NOT NULL DEFAULT 0, lease INTEGER NOT NULL DEFAULT 0, next_sequence INTEGER NOT NULL DEFAULT 0, attempt_next_sequence INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT, finished INTEGER);
+        CREATE TABLE IF NOT EXISTS execution_artifacts (execution TEXT, hash TEXT, PRIMARY KEY(execution,hash));
         CREATE TABLE IF NOT EXISTS events (execution TEXT, sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(execution,sequence));
         CREATE TABLE IF NOT EXISTS commands (execution TEXT, command_id TEXT, request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(execution,command_id));
         CREATE TABLE IF NOT EXISTS paired_clients (client TEXT PRIMARY KEY, token TEXT UNIQUE, books TEXT);
@@ -957,6 +1100,7 @@ impl Host {
         }
         migrate_execution_keys(&mut db, &config.data_dir)?;
         migrate_grant_origin(&mut db)?;
+        migrate_retention(&mut db)?;
         let host = Self {
             inner: Arc::new(Inner {
                 config,
@@ -1006,15 +1150,8 @@ impl Host {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(internal)?
             };
-            for id in ids {
-                tx.execute("DELETE FROM events WHERE execution=?", [&id])
-                    .map_err(internal)?;
-                tx.execute("DELETE FROM commands WHERE execution=?", [&id])
-                    .map_err(internal)?;
-                tx.execute("DELETE FROM executions WHERE id=?", [&id])
-                    .map_err(internal)?;
-                keys.push(id);
-            }
+            forget_executions(&tx, &ids)?;
+            keys.extend(ids);
             tx.execute(
                 "DELETE FROM grants WHERE client=? AND book=?",
                 params![client, book],
@@ -1032,8 +1169,12 @@ impl Host {
         )
         .map_err(internal)?;
         tx.commit().map_err(internal)?;
-        // The ledger no longer references any of this: remove the files. The db
-        // lock is still held, so no upload or import is mid-write.
+        self.remove_unreferenced(&db, &keys)
+    }
+    /// Removes the attempt stores of the forgotten executions `keys` and every
+    /// object file the ledger no longer knows. Called with the db lock held,
+    /// so no upload or import is mid-write.
+    fn remove_unreferenced(&self, db: &Connection, keys: &[String]) -> Result<(), ApiError> {
         let attempts = self.inner.config.data_dir.join("attempts");
         for key in keys {
             let prefix = format!("{}-", digest(key.as_bytes()));
@@ -1061,6 +1202,70 @@ impl Host {
             }
         }
         Ok(())
+    }
+    /// Runs the retention sweep as of `at` (seconds since the epoch): forgets
+    /// finished jobs older than `job_retention_seconds`, then releases every
+    /// grant no remaining job of its client and book uses and older than
+    /// `upload_grace_seconds`, then the files nothing grants. Failures are
+    /// logged and retried at the next sweep.
+    #[doc(hidden)]
+    pub fn settle_retention_at(&self, at: u64) {
+        if let Err(e) = self.try_settle_retention(at) {
+            eprintln!("retention sweep failed: {e}");
+        }
+    }
+    fn try_settle_retention(&self, at: u64) -> Result<(), ApiError> {
+        let config = &self.inner.config;
+        let mut db = self.inner.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        let expired: Vec<String> = {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT id FROM executions WHERE status IN {FINISHED} AND finished IS NOT NULL AND finished<=?"
+                ))
+                .map_err(internal)?;
+            stmt.query_map(
+                [at.saturating_sub(config.job_retention_seconds) as i64],
+                |r| r.get(0),
+            )
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?
+        };
+        forget_executions(&tx, &expired)?;
+        release_unused(&tx, at.saturating_sub(config.upload_grace_seconds))?;
+        tx.commit().map_err(internal)?;
+        self.remove_unreferenced(&db, &expired)
+    }
+    /// Forgets the client's finished execution `id` and releases the files no
+    /// other job of its book uses. The phone calls it once it has stored the
+    /// outputs; a queued or running job must be cancelled first.
+    fn delete_execution_for(&self, client: &Client, id: &str) -> Result<Value, ApiError> {
+        let mut db = self.inner.db.lock().unwrap();
+        let key = assert_owner(&db, client, id)?;
+        let finished: bool = db
+            .query_row(
+                &format!("SELECT status IN {FINISHED} FROM executions WHERE id=?"),
+                [&key],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if !finished {
+            return Err(conflict(
+                "execution_active",
+                "A queued or running execution cannot be deleted; cancel it first",
+            ));
+        }
+        let tx = db.transaction().map_err(internal)?;
+        let keys = vec![key];
+        forget_executions(&tx, &keys)?;
+        release_unused(
+            &tx,
+            now().saturating_sub(self.inner.config.upload_grace_seconds),
+        )?;
+        tx.commit().map_err(internal)?;
+        self.remove_unreferenced(&db, &keys)?;
+        Ok(json!({"execution_id": id, "state": "deleted"}))
     }
     fn recover(&self) -> Result<(), ApiError> {
         let mut db = self.inner.db.lock().unwrap();
@@ -1109,7 +1314,10 @@ impl Host {
             .route("/v1/books", post(create_book))
             .route("/v1/books/{id}", axum::routing::delete(delete_book))
             .route("/v1/executions", post(submit))
-            .route("/v1/executions/{id}", get(snapshot))
+            .route(
+                "/v1/executions/{id}",
+                get(snapshot).delete(delete_execution),
+            )
             .route("/v1/executions/{id}/events", get(observe))
             .route("/v1/executions/{id}/control", post(control))
             .route_layer(axum::middleware::from_fn_with_state(
@@ -1772,7 +1980,7 @@ async fn capabilities(
         features.push("client_books");
     }
     Ok(Json(
-        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes,"max_books_per_client":host.inner.config.max_books_per_client,"max_bytes_per_client":host.inner.config.max_bytes_per_client},"features":features}),
+        json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes,"max_books_per_client":host.inner.config.max_books_per_client,"max_bytes_per_client":host.inner.config.max_bytes_per_client,"job_retention_seconds":host.inner.config.job_retention_seconds,"upload_grace_seconds":host.inner.config.upload_grace_seconds},"features":features}),
     ))
 }
 #[derive(Deserialize)]
@@ -1880,8 +2088,8 @@ async fn put_artifact(
         .map_err(internal)?;
     }
     tx.execute(
-        "INSERT OR IGNORE INTO grants(client,book,hash,uploaded) VALUES(?,?,?,1)",
-        params![client.client_id, q.book_id, reference.sha256],
+        "INSERT INTO grants(client,book,hash,uploaded,granted) VALUES(?,?,?,1,?) ON CONFLICT(client,book,hash) DO UPDATE SET granted=excluded.granted",
+        params![client.client_id, q.book_id, reference.sha256, now() as i64],
     )
     .map_err(internal)?;
     tx.commit().map_err(internal)?;
@@ -2265,6 +2473,13 @@ impl Host {
             params![key, client.client_id, request.book_id, canonical],
         )
         .map_err(internal)?;
+        for reference in &refs {
+            tx.execute(
+                "INSERT OR IGNORE INTO execution_artifacts VALUES(?,?)",
+                params![key, reference.sha256],
+            )
+            .map_err(internal)?;
+        }
         let envelope = execution_envelope(&tx, &key, None, self.inner.config.retained_events)?;
         tx.commit().map_err(internal)?;
         Ok(envelope)
@@ -2343,6 +2558,14 @@ fn execution_envelope(
     Ok(
         json!({"revision":revision,"cursor_expired":expired,"next_cursor":next_sequence,"snapshot":snapshot}),
     )
+}
+async fn delete_execution(
+    State(host): State<Host>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let client = host.authenticate(&headers)?;
+    host.delete_execution_for(&client, &id).map(Json)
 }
 async fn snapshot(
     State(host): State<Host>,
@@ -2524,13 +2747,19 @@ impl Host {
                 }
             }));
         }
-        // Books marked deleting outside a request (`revoke`) are finished here.
+        // Books marked deleting outside a request (`revoke`) are finished here,
+        // and the retention sweep runs every RETENTION_INTERVAL.
         let host = self.clone();
         handles.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+            let mut retention = tokio::time::Instant::now();
             loop {
                 tick.tick().await;
                 host.settle_deleting();
+                if retention.elapsed() >= RETENTION_INTERVAL {
+                    retention = tokio::time::Instant::now();
+                    host.settle_retention_at(now());
+                }
             }
         }));
         handles
@@ -2674,6 +2903,7 @@ enum Ran {
 const MAX_EVENT_LINE: usize = 1024 * 1024;
 /// How often a serving host finishes books whose deletion began elsewhere.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 /// The wall-clock limit on one processor run, for both module kinds.
 const WALL_LIMIT: Duration = Duration::from_secs(300);
 fn wall_limit_exceeded() -> ApiError {
@@ -3203,8 +3433,15 @@ impl Host {
         context
             .db
             .execute(
-                "INSERT OR IGNORE INTO grants(client,book,hash) VALUES(?,?,?)",
-                params![context.claim.client, context.claim.book, reference.sha256],
+                "INSERT INTO grants(client,book,hash,granted) VALUES(?,?,?,?) ON CONFLICT(client,book,hash) DO UPDATE SET granted=excluded.granted",
+                params![context.claim.client, context.claim.book, reference.sha256, now() as i64],
+            )
+            .map_err(internal)?;
+        context
+            .db
+            .execute(
+                "INSERT OR IGNORE INTO execution_artifacts VALUES(?,?)",
+                params![context.claim.id, reference.sha256],
             )
             .map_err(internal)?;
         Ok(())

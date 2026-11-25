@@ -1841,10 +1841,10 @@ async fn legacy_grants_gain_an_origin_without_loss() {
         StatusCode::CONFLICT
     );
     drop(host);
-    // Going back to 0.2.4 needs only the column dropped.
+    // Going back to 0.2.4 needs 0.3.0's retention columns and 0.2.5's origin dropped.
     let db = Connection::open(&ledger).unwrap();
     db.execute_batch(
-        "ALTER TABLE grants DROP COLUMN uploaded; INSERT INTO grants VALUES('alice','mine','x')",
+        "DROP TRIGGER execution_finished; DROP TABLE execution_artifacts; ALTER TABLE executions DROP COLUMN finished; ALTER TABLE grants DROP COLUMN granted; ALTER TABLE grants DROP COLUMN uploaded; INSERT INTO grants VALUES('alice','mine','x')",
     )
     .unwrap();
 }
@@ -2132,4 +2132,370 @@ fn outputs_cannot_name_an_unrequested_server_held_model() {
     assert!(!host.object_path(&named.sha256).exists());
     assert_eq!(count(&host, "SELECT COUNT(*) FROM grants"), 0);
     assert_eq!(count(&host, "SELECT COUNT(*) FROM artifacts"), 0);
+}
+
+// Retention (0.3.0): a job's files live only while a job of that client and book needs them.
+fn text_ref(bytes: &[u8]) -> Value {
+    json!({"schema_id":"whisperbook.text_bytes","schema_version":1,"sha256":digest(bytes),"media_type":"text/plain","byte_length":bytes.len()})
+}
+fn sub_with(id: &str, book: &str, mode: &str, inputs: &[&[u8]]) -> SubmitRequest {
+    let mut request = request(mode);
+    request["input_artifacts"] = Value::Array(inputs.iter().map(|b| text_ref(b)).collect());
+    SubmitRequest {
+        execution_id: id.into(),
+        book_id: book.into(),
+        request,
+    }
+}
+async fn run_next(host: &Host) {
+    let claim = host.claim_next().unwrap().unwrap();
+    host.execute(claim).await.unwrap();
+}
+fn no_grace() -> Value {
+    json!({"client_books":true,"upload_grace_seconds":0})
+}
+
+#[tokio::test]
+async fn a_collected_job_releases_its_files() {
+    let (_dir, host) = fixture_with(no_grace());
+    assert_eq!(create_book(&host, ALICE, "mine").await.0, StatusCode::OK);
+    assert_eq!(
+        put(&host, ALICE, "mine", b"book-text").await,
+        StatusCode::OK
+    );
+    host.submit_for(
+        &client(&host),
+        sub_with("e1", "mine", "output", &[b"book-text"]),
+    )
+    .unwrap();
+    run_next(&host).await;
+    assert_eq!(fetch(&host, ALICE, "mine", b"hello").await, StatusCode::OK);
+    assert_eq!(
+        call(&host, "DELETE", "/v1/executions/e1", Some(BOB), Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, body) = call(
+        &host,
+        "DELETE",
+        "/v1/executions/e1",
+        Some(ALICE),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"execution_id":"e1","state":"deleted"}));
+    assert!(!host.object_path(&digest(b"book-text")).exists());
+    assert!(!host.object_path(&digest(b"hello")).exists());
+    assert_eq!(
+        fetch(&host, ALICE, "mine", b"hello").await,
+        StatusCode::NOT_FOUND
+    );
+    for table in [
+        "executions",
+        "events",
+        "commands",
+        "execution_artifacts",
+        "grants",
+        "artifacts",
+    ] {
+        assert_eq!(
+            count(&host, &format!("SELECT COUNT(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+    let attempts = host.inner.config.data_dir.join("attempts");
+    assert_eq!(fs::read_dir(attempts).unwrap().count(), 0);
+    assert_eq!(
+        call(&host, "GET", "/v1/executions/e1", Some(ALICE), Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &host,
+            "DELETE",
+            "/v1/executions/e1",
+            Some(ALICE),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    // The book scope stays: the phone may send its next job.
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM client_books"), 1);
+}
+
+#[tokio::test]
+async fn an_active_job_cannot_be_released() {
+    let (_dir, host) = fixture_with(no_grace());
+    host.submit_for(&client(&host), sub("running", "book-a", "slow"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.submit_for(&client(&host), sub("queued", "book-a", "ok"))
+        .unwrap();
+    for id in ["running", "queued"] {
+        let (status, body) = call(
+            &host,
+            "DELETE",
+            &format!("/v1/executions/{id}"),
+            Some(ALICE),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id}");
+        assert_eq!(body["error"]["code"], "execution_active", "{id}");
+    }
+    host.execute(claim).await.unwrap();
+    assert_eq!(
+        call(
+            &host,
+            "DELETE",
+            "/v1/executions/running",
+            Some(ALICE),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_file_another_job_uses_is_kept() {
+    let (_dir, host) = fixture_with(no_grace());
+    assert_eq!(put(&host, ALICE, "book-a", b"shared").await, StatusCode::OK);
+    assert_eq!(put(&host, BOB, "book-b", b"shared").await, StatusCode::OK);
+    for id in ["e1", "e2"] {
+        host.submit_for(&client(&host), sub_with(id, "book-a", "ok", &[b"shared"]))
+            .unwrap();
+        run_next(&host).await;
+    }
+    call(
+        &host,
+        "DELETE",
+        "/v1/executions/e1",
+        Some(ALICE),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        fetch(&host, ALICE, "book-a", b"shared").await,
+        StatusCode::OK
+    );
+    call(
+        &host,
+        "DELETE",
+        "/v1/executions/e2",
+        Some(ALICE),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        fetch(&host, ALICE, "book-a", b"shared").await,
+        StatusCode::NOT_FOUND
+    );
+    // Bob's grant of the same bytes was never Alice's to release, but no job of Bob's
+    // holds it either and the grace is zero: it goes at the same sweep, file included.
+    assert_eq!(
+        fetch(&host, BOB, "book-b", b"shared").await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn finished_jobs_expire_after_the_retention() {
+    let (_dir, host) = fixture();
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"book-text").await,
+        StatusCode::OK
+    );
+    host.submit_for(
+        &client(&host),
+        sub_with("e1", "book-a", "output", &[b"book-text"]),
+    )
+    .unwrap();
+    run_next(&host).await;
+    host.settle_retention_at(now() + 86_400 - 60);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM executions"), 1);
+    assert!(host.object_path(&digest(b"book-text")).exists());
+    host.settle_retention_at(now() + 86_400 + 700);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM executions"), 0);
+    assert!(!host.object_path(&digest(b"book-text")).exists());
+    assert!(!host.object_path(&digest(b"hello")).exists());
+}
+
+#[tokio::test]
+async fn queued_and_running_jobs_never_expire() {
+    let (_dir, host) = fixture();
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"book-text").await,
+        StatusCode::OK
+    );
+    host.submit_for(
+        &client(&host),
+        sub_with("running", "book-a", "slow", &[b"book-text"]),
+    )
+    .unwrap();
+    let _claim = host.claim_next().unwrap().unwrap();
+    host.submit_for(
+        &client(&host),
+        sub_with("queued", "book-a", "ok", &[b"book-text"]),
+    )
+    .unwrap();
+    host.settle_retention_at(now() + 10 * 86_400);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM executions"), 2);
+    assert!(host.object_path(&digest(b"book-text")).exists());
+}
+
+#[tokio::test]
+async fn an_upload_no_job_uses_waits_for_the_grace() {
+    let (_dir, host) = fixture();
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"waiting").await,
+        StatusCode::OK
+    );
+    host.settle_retention_at(now() + 590);
+    assert_eq!(
+        fetch(&host, ALICE, "book-a", b"waiting").await,
+        StatusCode::OK
+    );
+    host.settle_retention_at(now() + 601);
+    assert_eq!(
+        fetch(&host, ALICE, "book-a", b"waiting").await,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!host.object_path(&digest(b"waiting")).exists());
+    let (_, capabilities) = call(&host, "GET", "/v1/capabilities", Some(ALICE), Value::Null).await;
+    assert_eq!(capabilities["limits"]["job_retention_seconds"], 86_400);
+    assert_eq!(capabilities["limits"]["upload_grace_seconds"], 600);
+}
+
+#[tokio::test]
+async fn a_released_input_is_refused_as_the_app_expects() {
+    let (_dir, host) = fixture_with(no_grace());
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"book-text").await,
+        StatusCode::OK
+    );
+    host.submit_for(
+        &client(&host),
+        sub_with("e1", "book-a", "ok", &[b"book-text"]),
+    )
+    .unwrap();
+    run_next(&host).await;
+    call(
+        &host,
+        "DELETE",
+        "/v1/executions/e1",
+        Some(ALICE),
+        Value::Null,
+    )
+    .await;
+    // The app reads "forbidden" on submit as "the server lost this book's files" and uploads again.
+    let refused = host
+        .submit_for(
+            &client(&host),
+            sub_with("e2", "book-a", "ok", &[b"book-text"]),
+        )
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code),
+        (StatusCode::FORBIDDEN, "forbidden")
+    );
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"book-text").await,
+        StatusCode::OK
+    );
+    host.submit_for(
+        &client(&host),
+        sub_with("e2", "book-a", "ok", &[b"book-text"]),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_retried_job_is_not_expired_by_its_first_finish() {
+    let (_dir, host) = fixture();
+    host.submit_for(&client(&host), submission("lost", "slow"))
+        .unwrap();
+    let _claim = host.claim_next().unwrap().unwrap();
+    host.recover().unwrap();
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM executions WHERE finished IS NOT NULL"
+        ),
+        1
+    );
+    host.control_for(
+        &client(&host),
+        "lost",
+        ControlRequest {
+            command_id: "r1".into(),
+            expected_revision: 2,
+            action: "retry".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM executions WHERE finished IS NULL"
+        ),
+        1
+    );
+    host.settle_retention_at(now() + 10 * 86_400);
+    assert_eq!(count(&host, "SELECT COUNT(*) FROM executions"), 1);
+}
+
+#[tokio::test]
+async fn the_retention_migration_starts_every_clock_at_the_upgrade() {
+    let (dir, host) = fixture();
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"old-input").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put(&host, ALICE, "book-a", b"old-unused").await,
+        StatusCode::OK
+    );
+    host.submit_for(
+        &client(&host),
+        sub_with("e1", "book-a", "output", &[b"old-input"]),
+    )
+    .unwrap();
+    run_next(&host).await;
+    drop(host);
+    let data = dir.path().join("data");
+    {
+        let db = Connection::open(data.join("ledger.sqlite3")).unwrap();
+        db.execute_batch("DROP TABLE execution_artifacts; ALTER TABLE grants DROP COLUMN granted; ALTER TABLE executions DROP COLUMN finished;").unwrap();
+    }
+    let host = Host::open(config(&data)).unwrap();
+    let held = count(
+        &host,
+        &format!(
+            "SELECT COUNT(*) FROM execution_artifacts WHERE execution='alice/e1' AND hash IN ('{}','{}')",
+            digest(b"old-input"),
+            digest(b"hello")
+        ),
+    );
+    assert_eq!(held, 2);
+    assert_eq!(
+        count(
+            &host,
+            "SELECT COUNT(*) FROM executions WHERE finished IS NULL"
+        ),
+        0
+    );
+    host.settle_retention_at(now() + 601);
+    assert!(host.object_path(&digest(b"old-input")).exists());
+    assert!(!host.object_path(&digest(b"old-unused")).exists());
+    host.settle_retention_at(now() + 86_400 + 700);
+    assert!(!host.object_path(&digest(b"old-input")).exists());
 }
