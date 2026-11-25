@@ -1,5 +1,6 @@
 mod pool;
 mod strict_json;
+mod telemetry;
 pub mod worker;
 use axum::{
     Json, Router,
@@ -24,6 +25,10 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+pub use telemetry::TelemetryConfig;
+use telemetry::{
+    Attributes, Component, ErrorCode, Name, OperationId, Record, Severity, Telemetry, Version,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -80,6 +85,9 @@ pub struct Config {
     /// the job that needs it is submitted.
     #[serde(default = "default_upload_grace")]
     pub upload_grace_seconds: u64,
+    /// Content-free logs and metrics to an OTLP/HTTP collector; off when absent.
+    #[serde(default)]
+    pub telemetry: Option<TelemetryConfig>,
 }
 fn default_job_retention() -> u64 {
     24 * 60 * 60
@@ -225,6 +233,8 @@ struct Inner {
     wall_limit: Mutex<Duration>,
     /// Each module's processor files as they were at startup, by adapter ID.
     module_files: HashMap<String, Vec<(PathBuf, FileIdentity)>>,
+    /// Present when `telemetry` is configured.
+    telemetry: Option<Telemetry>,
     // Declared last so SQLite is closed before the directory lock is released.
     _lock: HostLock,
 }
@@ -1139,9 +1149,14 @@ impl Host {
                 .collect::<Result<Vec<_>, _>>()?;
             files.insert(m.adapter_id.clone(), identities);
         }
+        let telemetry = match &config.telemetry {
+            Some(t) => Some(Telemetry::open(t, &config.data_dir)?),
+            None => None,
+        };
         let host = Self {
             inner: Arc::new(Inner {
                 module_files: files,
+                telemetry,
                 config,
                 db: Mutex::new(db),
                 capabilities: Mutex::new(vec![]),
@@ -2521,7 +2536,25 @@ impl Host {
         }
         let envelope = execution_envelope(&tx, &key, None, self.inner.config.retained_events)?;
         tx.commit().map_err(internal)?;
+        if let Some(t) = &self.inner.telemetry {
+            let attributes = job_attributes(t, &key, &request.request);
+            t.record(Record::log(Name::JobSubmitted, Severity::Info, attributes));
+        }
         Ok(envelope)
+    }
+}
+/// A job's attributes: which processor, operation and version, and its
+/// salted hash. Values outside the contract's patterns are left out.
+fn job_attributes(t: &Telemetry, key: &str, request: &Value) -> Attributes {
+    let profile = &request["execution_profile"];
+    Attributes {
+        component: Some(Component::of_adapter(
+            profile["adapter_id"].as_str().unwrap_or(""),
+        )),
+        operation_id: request["operation_id"].as_str().and_then(OperationId::new),
+        adapter_version: profile["adapter_version"].as_str().and_then(Version::new),
+        job_hash: Some(t.hash(key)),
+        ..Default::default()
     }
 }
 /// The ledger key of the client's own execution `id`, or 404.
@@ -2751,6 +2784,15 @@ impl Host {
                     ));
                 }
                 tx.execute("UPDATE executions SET status='queued',revision=revision+1,result=NULL,error=NULL,lease=0 WHERE id=?",[id]).map_err(internal)?;
+                if let Some(t) = &self.inner.telemetry {
+                    let job: String = tx
+                        .query_row("SELECT request FROM executions WHERE id=?", [id], |r| {
+                            r.get(0)
+                        })
+                        .map_err(internal)?;
+                    let attributes = job_attributes(t, id, &dbjson(job));
+                    t.record(Record::log(Name::JobRetried, Severity::Info, attributes));
+                }
             }
             _ => {
                 return Err(bad(
@@ -2786,6 +2828,16 @@ impl Host {
                 }
             }));
         }
+        if let Some(interval) = self.inner.telemetry.as_ref().map(|t| t.interval) {
+            let host = self.clone();
+            handles.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                loop {
+                    tick.tick().await;
+                    host.flush_telemetry().await;
+                }
+            }));
+        }
         // Books marked deleting outside a request (`revoke`) are finished here,
         // and the retention sweep runs every RETENTION_INTERVAL.
         let host = self.clone();
@@ -2807,9 +2859,102 @@ impl Host {
     async fn run_claim(&self, claim: Claim) {
         let id = claim.id.clone();
         let fence = claim.fence;
+        let (request, attempt) = (claim.request.clone(), claim.attempt);
+        let started = std::time::Instant::now();
         if let Err(error) = self.execute(claim).await {
             let code = portable_error(error.code);
             let _ = self.fail_attempt(&id, fence, code, &error.message, code == "unavailable");
+        }
+        self.record_finish(&id, &request, attempt, started.elapsed());
+    }
+    /// Records how a job's attempt ended: completed, or failed with its code.
+    fn record_finish(&self, key: &str, request: &Value, attempt: u32, elapsed: Duration) {
+        let Some(t) = &self.inner.telemetry else {
+            return;
+        };
+        let row: Option<(String, Option<String>)> = self
+            .inner
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status,error FROM executions WHERE id=?",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((status, error)) = row else { return };
+        let attributes = job_attributes(t, key, request);
+        match status.as_str() {
+            "completed" => {
+                t.record(Record::log(
+                    Name::JobCompleted,
+                    Severity::Info,
+                    attributes.clone(),
+                ));
+                t.record(Record::metric(
+                    Name::JobDuration,
+                    elapsed.as_secs_f64() * 1000.0,
+                    attributes.clone(),
+                ));
+                t.record(Record::metric(
+                    Name::JobAttempts,
+                    attempt as f64,
+                    attributes,
+                ));
+            }
+            "failed" | "worker_lost" => {
+                let code = error
+                    .map(dbjson)
+                    .and_then(|e| e["code"].as_str().and_then(ErrorCode::new));
+                let failed = Attributes {
+                    error_code: code,
+                    ..attributes.clone()
+                };
+                t.record(Record::log(
+                    Name::JobFailed,
+                    Severity::Error,
+                    failed.clone(),
+                ));
+                t.record(Record::metric(Name::JobFailures, 1.0, failed));
+                t.record(Record::metric(
+                    Name::JobAttempts,
+                    attempt as f64,
+                    attributes,
+                ));
+            }
+            _ => {}
+        }
+    }
+    /// Samples each module's queue, then sends what telemetry holds. Errors
+    /// are logged; nothing waits on the collector.
+    #[doc(hidden)]
+    pub async fn flush_telemetry(&self) {
+        let Some(t) = &self.inner.telemetry else {
+            return;
+        };
+        let queued: HashMap<String, i64> = {
+            let db = self.inner.db.lock().unwrap();
+            let rows = db
+                .prepare("SELECT json_extract(request,'$.execution_profile.adapter_id'),COUNT(*) FROM executions WHERE status='queued' GROUP BY 1")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                        .collect::<Result<HashMap<_, _>, _>>()
+                });
+            rows.unwrap_or_default()
+        };
+        for m in &self.inner.config.modules {
+            let attributes = Attributes {
+                component: Some(Component::of_adapter(&m.adapter_id)),
+                ..Default::default()
+            };
+            let depth = queued.get(&m.adapter_id).copied().unwrap_or(0);
+            t.record(Record::metric(Name::QueueDepth, depth as f64, attributes));
+        }
+        if let Err(e) = t.flush().await {
+            eprintln!("telemetry export failed: {e}");
         }
     }
     fn claim_next(&self) -> Result<Option<Claim>, ApiError> {

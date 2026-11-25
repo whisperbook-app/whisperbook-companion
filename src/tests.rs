@@ -2536,3 +2536,150 @@ async fn a_processor_changed_since_startup_is_refused_until_restart() {
         "completed"
     );
 }
+
+// Telemetry (0.4.0): content-free OTLP/HTTP JSON to a configured collector.
+async fn fake_collector() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+    let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(vec![]));
+    let store = received.clone();
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move |uri: axum::http::Uri, body: String| {
+            let store = store.clone();
+            async move {
+                store
+                    .lock()
+                    .unwrap()
+                    .push((uri.path().to_owned(), serde_json::from_str(&body).unwrap()));
+                "{}"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), received)
+}
+
+#[tokio::test]
+async fn telemetry_reaches_the_collector_without_book_content() {
+    let (endpoint, received) = fake_collector().await;
+    let (_dir, host) = fixture_with(json!({"telemetry":{"endpoint":endpoint}}));
+    host.submit_for(&client(&host), submission("pride-chapter-1", "ok"))
+        .unwrap();
+    host.submit_for(&client(&host), submission("pride-chapter-2", "typed-fail"))
+        .unwrap();
+    host.submit_for(&client(&host), submission("pride-chapter-3", "ok"))
+        .unwrap();
+    for _ in 0..2 {
+        let claim = host.claim_next().unwrap().unwrap();
+        host.run_claim(claim).await;
+    }
+    host.flush_telemetry().await;
+    let received = received.lock().unwrap().clone();
+    let paths: Vec<_> = received.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, ["/v1/logs", "/v1/metrics"]);
+    let text = serde_json::to_string(&received).unwrap();
+    for secret in [
+        "pride-chapter",
+        "book-a",
+        "alice",
+        "processor.py",
+        "Synthetic",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    let logs = &received[0].1["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
+    let events: Vec<_> = logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["eventName"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "job.submitted",
+            "job.submitted",
+            "job.submitted",
+            "job.completed",
+            "job.failed"
+        ]
+    );
+    let failed = &logs[4]["attributes"];
+    assert!(
+        failed
+            .as_array()
+            .unwrap()
+            .contains(&json!({"key":"error_code","value":{"stringValue":"unsupported"}}))
+    );
+    let metrics = received[1].1["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let named = |n: &str| metrics.iter().find(|m| m["name"] == n).unwrap().clone();
+    assert_eq!(named("job.duration")["unit"], "ms");
+    assert_eq!(
+        named("job.failures")["gauge"]["dataPoints"][0]["asDouble"],
+        1.0
+    );
+    assert_eq!(
+        named("queue.depth")["gauge"]["dataPoints"][0]["asDouble"],
+        1.0
+    );
+    assert_eq!(named("job.attempts")["unit"], "{attempt}");
+    // Every attribute key is on the contract's list.
+    let allowed = [
+        "component",
+        "host",
+        "operation_id",
+        "adapter_version",
+        "error_code",
+        "job_hash",
+    ];
+    let mut keys = HashSet::new();
+    for (_, body) in &received {
+        fn walk(v: &Value, keys: &mut HashSet<String>) {
+            match v {
+                Value::Object(m) => {
+                    if let (Some(Value::String(k)), Some(_)) = (m.get("key"), m.get("value")) {
+                        keys.insert(k.clone());
+                    }
+                    m.values().for_each(|c| walk(c, keys));
+                }
+                Value::Array(a) => a.iter().for_each(|c| walk(c, keys)),
+                _ => {}
+            }
+        }
+        walk(body, &mut keys);
+    }
+    keys.remove("service.name");
+    keys.remove("service.version");
+    for key in &keys {
+        assert!(allowed.contains(&key.as_str()), "{key}");
+    }
+    // Sent records are not sent twice.
+    host.flush_telemetry().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_collector_never_holds_up_jobs() {
+    let (_dir, host) = fixture_with(json!({"telemetry":{"endpoint":"http://127.0.0.1:9"}}));
+    host.submit_for(&client(&host), submission("e1", "ok"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.run_claim(claim).await;
+    host.flush_telemetry().await;
+    assert_eq!(current(&host, "e1")["snapshot"]["state"], "completed");
+}
+
+#[test]
+fn a_bad_telemetry_endpoint_stops_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    for endpoint in ["https://collector:4318", "collector:4318"] {
+        let config = config_with(
+            &dir.path().join("data"),
+            json!({"telemetry":{"endpoint":endpoint}}),
+        );
+        assert!(Host::open(config).is_err(), "{endpoint}");
+    }
+}

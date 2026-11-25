@@ -1,6 +1,6 @@
 # Whisperbook Companion
 
-Private HTTPS job host for independently released Whisperbook processor CLIs or C libraries. Version 0.3.1. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
+Private HTTPS job host for independently released Whisperbook processor CLIs or C libraries. Version 0.4.0. Rust, MIT. This repository owns its SQLite ledger, artifact store, validation and subprocess adapter. It does not link sibling implementations or ship a shared SDK.
 
 ## Run
 
@@ -117,6 +117,12 @@ curl --cacert data/dev-cert.pem -H "Authorization: Bearer $COMPANION_TOKEN" \
   -H 'Content-Type: application/json' --data-binary @capture.json \
   https://localhost:9443/v1/executions
 ```
+
+## Telemetry
+
+Optional, off unless configured: `"telemetry":{"endpoint":"http://127.0.0.1:4318","interval_seconds":10}` sends logs and metrics as OTLP/HTTP JSON to a collector, for example one `grafana/otel-lgtm` container (`docker run -p 3000:3000 -p 4318:4318 grafana/otel-lgtm`, dashboards on port 3000). The endpoint is plain `http://HOST:PORT` with an optional base path; a bad one stops startup. Every `interval_seconds` (default 10) the host samples each module's queue and sends what it holds; a collector that is down only loses those records (at most 10,000 are kept between exports), never delays a job.
+
+Records follow whisperbook-contracts' `telemetry-record` (1.2.0 proposal, `docs/telemetry.md`) and carry no book content. Names: `job.submitted`, `job.completed`, `job.failed`, `job.retried` (logs); `job.duration` (ms), `job.attempts`, `job.failures`, `queue.depth` (metrics, as gauges). Attributes, all typed in `src/telemetry.rs`: `host` (`server`), `component` (document, cast, voice, else companion), `operation_id`, `adapter_version` and `error_code` only when they match the contract's patterns, and `job_hash`, the SHA-256 of a random per-installation salt (`data_dir/telemetry-salt`, 0600, never sent) and the job's ledger key. Book ids, client names, execution ids, error messages and paths have no field to go in. The exporter is this repository's own (OTLP/HTTP JSON over `hyper`), not the OpenTelemetry SDK, which would add a large dependency tree for four logs and four gauges.
 
 ## Retention: no book state
 

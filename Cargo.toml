@@ -1,6 +1,6 @@
 [package]
 name = "whisperbook-companion"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Private durable HTTPS execution host for Whisperbook processors"
@@ -10,6 +10,9 @@ axum = "0.8"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 fs2 = "0.4"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
@@ -25,4 +28,3 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
