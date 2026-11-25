@@ -28,7 +28,8 @@ use std::{
 };
 pub use telemetry::TelemetryConfig;
 use telemetry::{
-    Attributes, Component, ErrorCode, Name, OperationId, Record, Severity, Telemetry, Version,
+    Attributes, Component, ErrorCode, Host as TelemetryHost, Name, OperationId, Record, Severity,
+    Telemetry, Version,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -1374,6 +1375,7 @@ impl Host {
             )
             .route("/v1/executions/{id}/events", get(observe))
             .route("/v1/executions/{id}/control", post(control))
+            .route("/v1/telemetry", post(relay_telemetry))
             .route_layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 authorize,
@@ -2033,6 +2035,9 @@ async fn capabilities(
     if host.inner.config.client_books {
         features.push("client_books");
     }
+    if host.inner.telemetry.is_some() {
+        features.push("telemetry_relay");
+    }
     Ok(Json(
         json!({"protocol_version":"1.0.0","host_version":env!("CARGO_PKG_VERSION"),"modules":host.inner.capabilities.lock().unwrap().clone(),"limits":{"workers":host.inner.config.workers,"max_attempts":host.inner.config.max_attempts,"max_artifact_bytes":host.inner.config.max_artifact_bytes,"max_books_per_client":host.inner.config.max_books_per_client,"max_bytes_per_client":host.inner.config.max_bytes_per_client,"job_retention_seconds":host.inner.config.job_retention_seconds,"upload_grace_seconds":host.inner.config.upload_grace_seconds},"features":features}),
     ))
@@ -2631,6 +2636,55 @@ fn execution_envelope(
         json!({"revision":revision,"cursor_expired":expired,"next_cursor":next_sequence,"snapshot":snapshot}),
     )
 }
+/// Records a paired phone chose to send (ADR 0021, Q14), forwarded to this
+/// host's collector. Every record is parsed strictly against the contract's
+/// `telemetry-record`; one that is not is refused with the whole batch, and
+/// the answer names only its position and the rule it breaks.
+async fn relay_telemetry(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    host.authenticate(&headers)?;
+    let Some(t) = &host.inner.telemetry else {
+        return Err(conflict(
+            "telemetry_off",
+            "This server forwards no telemetry",
+        ));
+    };
+    let value =
+        strict_json::parse(&body).map_err(|_| bad("invalid_json", "Body must be valid JSON"))?;
+    let records = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("records"))
+        .and_then(Value::as_array)
+        .filter(|r| (1..=MAX_RELAYED_RECORDS).contains(&r.len()))
+        .ok_or_else(|| {
+            bad(
+                "invalid_request",
+                format!("Body is {{\"records\":[...]}} with 1 to {MAX_RELAYED_RECORDS} records"),
+            )
+        })?;
+    let mut parsed = Vec::with_capacity(records.len());
+    for (i, record) in records.iter().enumerate() {
+        let record = Record::from_contract_json(record)
+            .and_then(|r| {
+                (r.host() == TelemetryHost::Phone)
+                    .then_some(r)
+                    .ok_or("a phone's record has host phone")
+            })
+            .map_err(|rule| bad("invalid_record", format!("record {i}: {rule}")))?;
+        parsed.push(record);
+    }
+    let accepted = parsed.len();
+    for record in parsed {
+        t.record(Some(record));
+    }
+    Ok(Json(json!({ "accepted": accepted })))
+}
+/// The most records one relay call may carry.
+const MAX_RELAYED_RECORDS: usize = 500;
 async fn delete_execution(
     State(host): State<Host>,
     Path(id): Path<String>,

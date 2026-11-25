@@ -2683,3 +2683,94 @@ fn a_bad_telemetry_endpoint_stops_startup() {
         assert!(Host::open(config).is_err(), "{endpoint}");
     }
 }
+
+// Relaying a phone's telemetry (0.4.1): strict, content-free, only when configured.
+fn phone_records() -> Value {
+    json!({"records":[
+        {"telemetry_version":1,"kind":"metric","name":"preparation.audio_rate","time_unix_ms":1795600000000u64,
+         "value":1.93,"unit":"1","attributes":{"host":"phone","process":"preparation","app_version":"1.6.33",
+         "device_hash":"0b1e2d3c4f5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0","thermal_status":1,"screen_on":true}},
+        {"telemetry_version":1,"kind":"log","name":"preparation.paused","time_unix_ms":1795600000000u64,
+         "severity":"warn","attributes":{"host":"phone"}}
+    ]})
+}
+
+#[tokio::test]
+async fn a_phones_records_are_relayed_to_the_collector() {
+    let (endpoint, received) = fake_collector().await;
+    let (_dir, host) = fixture_with(json!({"telemetry":{"endpoint":endpoint}}));
+    let (_, capabilities) = call(&host, "GET", "/v1/capabilities", Some(ALICE), Value::Null).await;
+    assert!(
+        capabilities["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("telemetry_relay"))
+    );
+    let (status, body) = call(&host, "POST", "/v1/telemetry", Some(ALICE), phone_records()).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"accepted":2})));
+    host.flush_telemetry().await;
+    let received = received.lock().unwrap().clone();
+    let text = serde_json::to_string(&received).unwrap();
+    assert!(text.contains("preparation.audio_rate") && text.contains("preparation.paused"));
+    assert!(text.contains(r#"{"key":"host","value":{"stringValue":"phone"}}"#));
+    assert!(text.contains(r#"{"key":"thermal_status","value":{"intValue":"1"}}"#));
+    assert!(!text.contains("alice"), "the client is not named: {text}");
+}
+
+#[tokio::test]
+async fn one_bad_record_refuses_the_whole_batch_without_echoing_it() {
+    let (endpoint, received) = fake_collector().await;
+    let (_dir, host) = fixture_with(json!({"telemetry":{"endpoint":endpoint}}));
+    let mut batch = phone_records();
+    batch["records"][1]["attributes"]["book_title"] = json!("Pride and Prejudice");
+    let (status, body) = call(&host, "POST", "/v1/telemetry", Some(ALICE), batch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_record");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("record 1:"), "{message}");
+    assert!(!message.contains("Pride"), "{message}");
+    let mut server = phone_records();
+    server["records"][0]["attributes"]["host"] = json!("server");
+    let (status, body) = call(&host, "POST", "/v1/telemetry", Some(ALICE), server).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("invalid_record"))
+    );
+    for wrong in [
+        json!({"records":[]}),
+        json!({"records":phone_records()["records"],"extra":1}),
+        json!([]),
+    ] {
+        let (status, _) = call(&host, "POST", "/v1/telemetry", Some(ALICE), wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        call(&host, "POST", "/v1/telemetry", None, phone_records())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    host.flush_telemetry().await;
+    let text = serde_json::to_string(&*received.lock().unwrap()).unwrap();
+    assert!(
+        !text.contains("preparation.audio_rate"),
+        "nothing of a refused batch is sent: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_without_telemetry_refuses_relays() {
+    let (_dir, host) = fixture();
+    let (_, capabilities) = call(&host, "GET", "/v1/capabilities", Some(ALICE), Value::Null).await;
+    assert!(
+        !capabilities["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("telemetry_relay"))
+    );
+    let (status, body) = call(&host, "POST", "/v1/telemetry", Some(ALICE), phone_records()).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("telemetry_off"))
+    );
+}
