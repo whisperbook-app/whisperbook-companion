@@ -983,3 +983,42 @@ async fn seat_preparation_failure_is_retryable() {
     assert_eq!(done["state"], "completed", "{done}");
     stop(workers);
 }
+
+#[tokio::test]
+async fn a_library_replaced_while_serving_is_refused_until_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = library_config(dir.path());
+    let host = open(config.clone()).unwrap();
+    let workers = host.start_workers();
+    submit(&host, "before", "ok").await;
+    assert_eq!(
+        settled(&host, "before", Duration::from_secs(20)).await["state"],
+        "completed"
+    );
+    // A newer build lands on the same path while a warm worker still runs the old one.
+    std::thread::sleep(Duration::from_millis(20));
+    common::fake_library(dir.path());
+    submit(&host, "after", "ok").await;
+    let refused = settled(&host, "after", Duration::from_secs(20)).await;
+    assert_eq!(refused["state"], "failed", "{refused}");
+    assert_eq!(refused["error"]["code"], "unavailable", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("changed since the server started"),
+        "{message}"
+    );
+    // Restart: the aborted workers must have let go of the host before it reopens.
+    for worker in workers {
+        worker.abort();
+        let _ = worker.await;
+    }
+    drop(host);
+    let host = open(config).unwrap();
+    let workers = host.start_workers();
+    submit(&host, "restarted", "ok").await;
+    assert_eq!(
+        settled(&host, "restarted", Duration::from_secs(20)).await["state"],
+        "completed"
+    );
+    stop(workers);
+}

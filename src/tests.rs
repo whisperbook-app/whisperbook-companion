@@ -2499,3 +2499,40 @@ async fn the_retention_migration_starts_every_clock_at_the_upgrade() {
     host.settle_retention_at(now() + 86_400 + 700);
     assert!(!host.object_path(&digest(b"old-input")).exists());
 }
+
+// One version per pool (0.3.1): a module whose files changed since startup refuses every job.
+#[tokio::test]
+async fn a_processor_changed_since_startup_is_refused_until_restart() {
+    let (dir, host) = fixture();
+    host.submit_for(&client(&host), submission("before", "ok"))
+        .unwrap();
+    run_next(&host).await;
+    assert_eq!(current(&host, "before")["snapshot"]["state"], "completed");
+    let script = dir.path().join("processor.py");
+    let mut text = fs::read_to_string(&script).unwrap();
+    text.push_str("\n# a newer build\n");
+    fs::write(&script, text).unwrap();
+    host.submit_for(&client(&host), submission("after", "ok"))
+        .unwrap();
+    let claim = host.claim_next().unwrap().unwrap();
+    host.run_claim(claim).await;
+    let snapshot = current(&host, "after")["snapshot"].clone();
+    assert_eq!(snapshot["state"], "failed", "{snapshot}");
+    assert_eq!(snapshot["error"]["code"], "unavailable", "{snapshot}");
+    assert_eq!(snapshot["error"]["retryable"], true, "{snapshot}");
+    let message = snapshot["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("changed since the server started"),
+        "{message}"
+    );
+    assert!(message.contains("processor.py"), "{message}");
+    drop(host);
+    let host = Host::open(config(&dir.path().join("data"))).unwrap();
+    host.submit_for(&client(&host), submission("restarted", "ok"))
+        .unwrap();
+    run_next(&host).await;
+    assert_eq!(
+        current(&host, "restarted")["snapshot"]["state"],
+        "completed"
+    );
+}

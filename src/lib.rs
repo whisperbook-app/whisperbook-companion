@@ -223,10 +223,40 @@ struct Inner {
     pools: HashMap<String, WorkerPool>,
     /// The processor wall limit, `WALL_LIMIT` unless a test overrides it.
     wall_limit: Mutex<Duration>,
+    /// Each module's processor files as they were at startup, by adapter ID.
+    module_files: HashMap<String, Vec<(PathBuf, FileIdentity)>>,
     // Declared last so SQLite is closed before the directory lock is released.
     _lock: HostLock,
 }
 struct HostLock(fs::File);
+/// What tells a file's bytes apart without reading them: replacing or
+/// rewriting the file changes at least one field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_ns: i128,
+}
+fn file_identity(path: &std::path::Path) -> std::io::Result<FileIdentity> {
+    let meta = fs::metadata(path)?;
+    Ok(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+    })
+}
+/// The files whose code a module's jobs run: a library module's library; a
+/// command module's binary and every argument that names a file (a script).
+fn module_files(m: &Module) -> Vec<PathBuf> {
+    match (m.kind, &m.library) {
+        (ModuleKind::Library, Some(library)) => vec![library.clone()],
+        _ => std::iter::once(m.binary.clone())
+            .chain(m.args.iter().map(PathBuf::from).filter(|p| p.is_file()))
+            .collect(),
+    }
+}
 impl Drop for HostLock {
     fn drop(&mut self) {
         // Closing alone leaves flock held while a concurrently forked child retains the
@@ -1101,8 +1131,17 @@ impl Host {
         migrate_execution_keys(&mut db, &config.data_dir)?;
         migrate_grant_origin(&mut db)?;
         migrate_retention(&mut db)?;
+        let mut files = HashMap::new();
+        for m in &config.modules {
+            let identities = module_files(m)
+                .into_iter()
+                .map(|path| file_identity(&path).map(|id| (path, id)))
+                .collect::<Result<Vec<_>, _>>()?;
+            files.insert(m.adapter_id.clone(), identities);
+        }
         let host = Self {
             inner: Arc::new(Inner {
+                module_files: files,
                 config,
                 db: Mutex::new(db),
                 capabilities: Mutex::new(vec![]),
@@ -2916,6 +2955,29 @@ fn oversized_event() -> ApiError {
     bad("resource_exhausted", "Processor event exceeds 1 MiB")
 }
 impl Host {
+    /// Refuses a module whose processor files changed since startup: a worker
+    /// started now would load other code than the warm ones and than the
+    /// `describe` this host holds, so one pool would mix versions. Every job
+    /// of that module is refused until the host restarts.
+    fn check_module_unchanged(&self, module: &Module) -> Result<(), ApiError> {
+        let files = self.inner.module_files.get(&module.adapter_id);
+        for (path, identity) in files.into_iter().flatten() {
+            if file_identity(path).ok().as_ref() != Some(identity) {
+                let message = format!(
+                    "{}: {} changed since the server started; restart the server so that every worker runs one version",
+                    module.adapter_id,
+                    path.display()
+                );
+                eprintln!("{message}");
+                return Err(ApiError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "unavailable",
+                    message,
+                });
+            }
+        }
+        Ok(())
+    }
     async fn execute(&self, claim: Claim) -> Result<(), ApiError> {
         let (_, _, adapter) = validate_request(&claim.request)?;
         let module = self
@@ -2926,6 +2988,7 @@ impl Host {
             .find(|m| m.adapter_id == adapter)
             .unwrap()
             .clone();
+        self.check_module_unchanged(&module)?;
         let attempt_id = format!("{}-attempt-{}", claim.public(), claim.attempt);
         let invocation =
             json!({"execution_id":claim.public(),"attempt_id":attempt_id,"request":claim.request});
