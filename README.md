@@ -2,6 +2,8 @@
 
 Private HTTPS job host that runs independently released Whisperbook processor CLIs or C libraries and keeps their jobs and artifacts in its own durable ledger.
 
+**About.** This is a personal, experimental project, built with substantial help from AI coding agents (Claude Code and Codex); commits made with Claude Code carry `Co-Authored-By` trailers. Where the docs mention "the owner", they mean the maintainer.
+
 ```mermaid
 flowchart LR
   client["Client (phone)"] -- "HTTPS + bearer token" --> api["/v1 API (axum)"]
@@ -57,6 +59,10 @@ python3 tests/https_smoke.py target/debug/whisperbook-companion
 Version 0.5.0. A book's files are kept only while a job needs them; finished jobs go on `DELETE` or after the retention time. Phones are added with `invite --client NAME` and removed with `revoke --client NAME`. Processors are trusted local programs; the adapter is not an OS sandbox.
 
 Without `tls_cert`/`tls_key` the host creates a self-signed certificate (localhost plus `dev_cert_names`) and prints its SHA-256 fingerprint; verify it before pairing. Ledger migrations are one-way: see the journal before downgrading. A `Dockerfile` is included. Telemetry records follow whisperbook-contracts' `telemetry-record`.
+
+**Bearer tokens at rest.** A paired client's bearer token is stored in plaintext in the ledger (`DATA_DIR/ledger.sqlite3`, table `paired_clients`), and tokens of clients listed in the config file are plaintext in that file; only invite tokens are stored as SHA-256. Protect the data directory and config file as secrets.
+
+**Voice licences when hosting.** The host itself bundles no models. If it runs Whisperbook Voice with the French Piper voice Tom, that voice is AGPL-3.0: serving its speech to users over a network requires offering them the corresponding source (ADR 0017 in rune-whisperbook). The same Piper runtime includes eSpeak-ng (GPL-3.0-or-later); see [whisperbook-voice](https://github.com/whisperbook-app/whisperbook-voice).
 
 License: [MIT](LICENSE).
 

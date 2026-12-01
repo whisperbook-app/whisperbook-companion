@@ -1407,7 +1407,7 @@ fn dev_cert_names_are_added_and_a_change_regenerates() {
     drop(host);
     let named = config_with(
         &data,
-        json!({"dev_cert_names":["192.168.1.5","mac-studio.local"]}),
+        json!({"dev_cert_names":["192.0.2.5","companion.example"]}),
     );
     let host = Host::open(named.clone()).unwrap();
     host.tls_files().unwrap();
@@ -1418,8 +1418,8 @@ fn dev_cert_names_are_added_and_a_change_regenerates() {
         .unwrap()
         .unwrap();
     let der = der.as_ref();
-    assert!(der.windows(16).any(|w| w == b"mac-studio.local"));
-    assert!(der.windows(4).any(|w| w == [192, 168, 1, 5]));
+    assert!(der.windows(17).any(|w| w == b"companion.example"));
+    assert!(der.windows(4).any(|w| w == [192, 0, 2, 5]));
     // The same names keep the same certificate.
     drop(host);
     let host = Host::open(named.clone()).unwrap();
