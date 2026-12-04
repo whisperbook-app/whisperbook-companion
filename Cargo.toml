@@ -1,29 +1,39 @@
 [package]
 name = "whisperbook-companion"
-version = "0.5.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT"
-description = "Private durable HTTPS execution host for Whisperbook processors"
+description = "High-throughput HTTPS execution host for Whisperbook Contracts v2.0 with opt-in blind E2EE sync"
 
 [dependencies]
 axum = "0.8"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+flate2 = "1.1"
+fs2 = "0.4"
+futures-util = "0.3"
 hex = "0.4"
 http-body-util = "0.1"
+http-range-header = "0.4"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-fs2 = "0.4"
+libloading = "0.8"
+mdns-sd = "0.11"
 rcgen = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
-rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_jcs = "0.1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "0.26"
+whisperbook-wire = { path = "../whisperbook-contracts/rust/whisperbook-wire" }
 
 [dev-dependencies]
 tempfile = "3"

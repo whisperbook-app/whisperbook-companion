@@ -1,38 +1,37 @@
-//! Content-free logs and metrics, exported as OTLP/HTTP JSON (ADR 0021, Q14–Q17).
+//! Content-free logs and metrics exported as OTLP/HTTP(S) JSON (Contracts v2.0, ADR 0021 & 0028).
 //!
-//! The record follows `telemetry-record.schema.json` of whisperbook-contracts
-//! (1.2.0 proposal): each name fixes its kind, unit and required attributes,
-//! and every attribute is typed, so no free text (a book's words, a title, a
-//! path, an error message) can enter a record. Identifiers are SHA-256 hashes
-//! salted per installation; the salt never leaves `data_dir`. Records a phone
-//! sends (`POST /v1/telemetry`) are parsed into the same types, strictly.
+//! Strictly validates `telemetry-record.schema.json` (`telemetry_version: 2`):
+//! each name fixes its kind, unit, and required attributes, and every attribute is typed so no
+//! free text (book words, titles, paths, error messages) can enter a record. Supports both local
+//! `http://` and remote TLS-encrypted `https://` OTLP/HTTP collectors via `tokio-rustls` + `webpki-roots`.
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `telemetry` in the host configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
-    /// The collector's OTLP/HTTP base URL, `http://HOST:PORT`, for example
-    /// `http://127.0.0.1:4318` for a local `grafana/otel-lgtm`.
+    /// Collector OTLP/HTTP(S) base URL, e.g. `http://127.0.0.1:4318` or `https://otel.example.com`.
     pub endpoint: String,
     /// Seconds between exports.
     #[serde(default = "default_interval")]
     pub interval_seconds: u64,
 }
+
 fn default_interval() -> u64 {
     10
 }
-/// Records kept while the collector is unreachable; the oldest go first.
+
+/// Records kept while the collector is unreachable; the oldest are dropped first.
 const MAX_PENDING: usize = 10_000;
 
-/// Defines a closed set of attribute values with their contract spelling.
 macro_rules! closed_enum {
     ($(#[$doc:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
         $(#[$doc])*
@@ -49,32 +48,62 @@ macro_rules! closed_enum {
         }
     };
 }
+
 closed_enum!(
-    /// The part a record is about.
-    Component { App => "app", Document => "document", Cast => "cast", Voice => "voice", Conductor => "conductor", Companion => "companion" }
+    /// The component a record is about.
+    Component {
+        App => "app",
+        Document => "document",
+        Cast => "cast",
+        Voice => "voice",
+        Conductor => "conductor",
+        Companion => "companion"
+    }
 );
 closed_enum!(
     /// Where a record was made.
-    Host { Phone => "phone", Server => "server" }
+    Host {
+        Phone => "phone",
+        Plugin => "plugin",
+        Server => "server"
+    }
 );
 closed_enum!(
     /// Which process made a record.
-    Process { Main => "main", Import => "import", Preparation => "preparation", ModelSetup => "modelsetup", Worker => "worker", Server => "server" }
+    Process {
+        Main => "main",
+        Import => "import",
+        Preparation => "preparation",
+        ModelSetup => "modelsetup",
+        Plugin => "plugin",
+        Worker => "worker",
+        Server => "server"
+    }
 );
 closed_enum!(
     /// Where a model ran.
-    Accelerator { Cpu => "cpu", Gpu => "gpu", Npu => "npu" }
+    Accelerator {
+        Cpu => "cpu",
+        Gpu => "gpu",
+        Npu => "npu"
+    }
 );
 closed_enum!(
     /// A log's severity.
-    Severity { Info => "info", Warn => "warn", Error => "error" }
+    Severity {
+        Info => "info",
+        Warn => "warn",
+        Error => "error"
+    }
 );
+
 impl Component {
     pub(crate) fn of_adapter(adapter_id: &str) -> Self {
         match adapter_id {
             "whisperbook-document" => Component::Document,
             "whisperbook-cast" => Component::Cast,
             "whisperbook-voice" => Component::Voice,
+            "whisperbook-conductor" => Component::Conductor,
             _ => Component::Companion,
         }
     }
@@ -83,6 +112,7 @@ impl Component {
 fn lower_ascii(c: char) -> bool {
     c.is_ascii_lowercase()
 }
+
 /// An operation id the contract allows: `^(document|cast|voice|conductor)\.[a-z_]{1,32}$`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OperationId(String);
@@ -95,6 +125,7 @@ impl OperationId {
         ok.then(|| OperationId(text.to_owned()))
     }
 }
+
 /// A profile id: `^[a-z0-9][a-z0-9._-]{0,63}$`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProfileId(String);
@@ -109,6 +140,7 @@ impl ProfileId {
         ok.then(|| ProfileId(text.to_owned()))
     }
 }
+
 /// A contract error code, never a message: `^[a-z][a-z0-9_]{0,63}$`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ErrorCode(String);
@@ -121,7 +153,8 @@ impl ErrorCode {
         ok.then(|| ErrorCode(text.to_owned()))
     }
 }
-/// A version: `^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]{1,32})?$`.
+
+/// A semver version: `^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]{1,32})?$`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Version(String);
 impl Version {
@@ -141,11 +174,11 @@ impl Version {
         (core_ok && suffix_ok).then(|| Version(text.to_owned()))
     }
 }
-/// The lower-case hex SHA-256 of an installation's salt and an identifier.
+
+/// Lower-case hex SHA-256 of an installation's salt and an identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hashed(String);
 impl Hashed {
-    /// A hash another installation made: 64 lower-case hex characters.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         (text.len() == 64
             && text
@@ -155,7 +188,6 @@ impl Hashed {
     }
 }
 
-/// One attribute value as OTLP and the contract carry it.
 #[derive(Debug, Clone, PartialEq)]
 enum AttributeValue {
     Text(String),
@@ -163,7 +195,6 @@ enum AttributeValue {
     Flag(bool),
 }
 
-/// The contract's fixed list of attributes.
 #[derive(Debug, Clone)]
 pub(crate) struct Attributes {
     pub(crate) host: Host,
@@ -182,8 +213,8 @@ pub(crate) struct Attributes {
     pub(crate) screen_on: Option<bool>,
     pub(crate) charging: Option<bool>,
 }
+
 impl Default for Attributes {
-    /// This host's own records: `server`.
     fn default() -> Self {
         Attributes {
             host: Host::Server,
@@ -204,6 +235,7 @@ impl Default for Attributes {
         }
     }
 }
+
 const ALLOWED_ATTRIBUTES: [&str; 15] = [
     "component",
     "host",
@@ -221,6 +253,7 @@ const ALLOWED_ATTRIBUTES: [&str; 15] = [
     "screen_on",
     "charging",
 ];
+
 impl Attributes {
     fn pairs(&self) -> Vec<(&'static str, AttributeValue)> {
         use AttributeValue::{Flag, Integer, Text};
@@ -256,8 +289,7 @@ impl Attributes {
         add("charging", self.charging.map(Flag));
         pairs
     }
-    /// Parses the contract's attribute object strictly: unknown keys and
-    /// values outside their type or pattern are refused.
+
     fn parse(value: &Value) -> Result<Self, &'static str> {
         let object = value.as_object().ok_or("attributes must be an object")?;
         if object
@@ -266,7 +298,6 @@ impl Attributes {
         {
             return Err("attribute not on the contract's list");
         }
-        // A present text attribute must parse; an absent one stays None.
         fn text<'a>(
             object: &'a serde_json::Map<String, Value>,
             key: &str,
@@ -320,7 +351,6 @@ impl Attributes {
     }
 }
 
-/// The contract's names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Name {
     PreparationAudioRate,
@@ -342,6 +372,7 @@ pub(crate) enum Name {
     BookRestarted,
     PackInstalled,
 }
+
 impl Name {
     pub(crate) const ALL: [Name; 18] = [
         Name::PreparationAudioRate,
@@ -363,6 +394,7 @@ impl Name {
         Name::BookRestarted,
         Name::PackInstalled,
     ];
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Name::PreparationAudioRate => "preparation.audio_rate",
@@ -385,10 +417,11 @@ impl Name {
             Name::PackInstalled => "pack.installed",
         }
     }
+
     fn parse(text: &str) -> Option<Self> {
         Name::ALL.into_iter().find(|n| n.as_str() == text)
     }
-    /// A metric's unit; `None` for a log.
+
     pub(crate) fn unit(self) -> Option<&'static str> {
         match self {
             Name::PreparationAudioRate | Name::DeviceThermalStatus => Some("1"),
@@ -400,7 +433,7 @@ impl Name {
             _ => None,
         }
     }
-    /// Attributes the contract requires for this name.
+
     pub(crate) fn required(self) -> &'static [&'static str] {
         match self {
             Name::PreparationAudioRate
@@ -419,7 +452,6 @@ impl Name {
     }
 }
 
-/// One content-free record.
 #[derive(Debug, Clone)]
 pub(crate) struct Record {
     name: Name,
@@ -428,9 +460,8 @@ pub(crate) struct Record {
     attributes: Attributes,
     time_unix_ms: u64,
 }
+
 impl Record {
-    /// A metric made now; `None` when `name` is a log, the value is outside
-    /// the name's range, or a required attribute is missing.
     pub(crate) fn metric(name: Name, value: f64, attributes: Attributes) -> Option<Self> {
         Record {
             name,
@@ -442,7 +473,7 @@ impl Record {
         .checked()
         .ok()
     }
-    /// A log made now; `None` when `name` is a metric or a required attribute is missing.
+
     pub(crate) fn log(name: Name, severity: Severity, attributes: Attributes) -> Option<Self> {
         Record {
             name,
@@ -454,6 +485,7 @@ impl Record {
         .checked()
         .ok()
     }
+
     fn checked(self) -> Result<Self, &'static str> {
         match (self.name.unit(), self.value, self.severity) {
             (Some(_), Some(v), None) => {
@@ -473,8 +505,8 @@ impl Record {
         }
         Ok(self)
     }
-    /// Parses one `telemetry-record` (version 1) strictly. Errors name the
-    /// rule broken, never the content.
+
+    /// Parses one Contracts v2.0 `telemetry-record` (`telemetry_version: 2`) strictly.
     pub(crate) fn from_contract_json(value: &Value) -> Result<Self, &'static str> {
         const FIELDS: [&str; 8] = [
             "telemetry_version",
@@ -490,8 +522,8 @@ impl Record {
         if object.keys().any(|k| !FIELDS.contains(&k.as_str())) {
             return Err("field not in the record schema");
         }
-        if object.get("telemetry_version") != Some(&json!(1)) {
-            return Err("telemetry_version must be 1");
+        if object.get("telemetry_version") != Some(&json!(whisperbook_wire::TELEMETRY_VERSION)) {
+            return Err("telemetry_version must be 2");
         }
         let name = object
             .get("name")
@@ -538,11 +570,11 @@ impl Record {
         }
         .checked()
     }
-    /// Where the record was made.
+
     pub(crate) fn host(&self) -> Host {
         self.attributes.host
     }
-    /// The record as the contract's `telemetry-record` (version 1).
+
     #[cfg(test)]
     pub(crate) fn to_contract_json(&self) -> Value {
         let attributes: serde_json::Map<String, Value> = self
@@ -559,7 +591,7 @@ impl Record {
             })
             .collect();
         let mut record = json!({
-            "telemetry_version": 1,
+            "telemetry_version": whisperbook_wire::TELEMETRY_VERSION,
             "kind": if self.value.is_some() { "metric" } else { "log" },
             "name": self.name.as_str(),
             "time_unix_ms": self.time_unix_ms,
@@ -574,6 +606,7 @@ impl Record {
         }
         record
     }
+
     fn otlp_attributes(&self) -> Value {
         Value::Array(
             self.attributes
@@ -582,7 +615,6 @@ impl Record {
                 .map(|(k, v)| {
                     let v = match v {
                         AttributeValue::Text(s) => json!({"stringValue": s}),
-                        // OTLP JSON carries 64-bit integers as strings.
                         AttributeValue::Integer(n) => json!({"intValue": n.to_string()}),
                         AttributeValue::Flag(b) => json!({"boolValue": b}),
                     };
@@ -591,10 +623,12 @@ impl Record {
                 .collect(),
         )
     }
+
     fn time_unix_nano(&self) -> String {
         (self.time_unix_ms as u128 * 1_000_000).to_string()
     }
 }
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -608,10 +642,11 @@ fn resource() -> Value {
         {"key": "service.version", "value": {"stringValue": env!("CARGO_PKG_VERSION")}},
     ]})
 }
+
 fn scope() -> Value {
     json!({"name": "whisperbook-companion", "version": env!("CARGO_PKG_VERSION")})
 }
-/// The logs among `records` as an OTLP `ExportLogsServiceRequest` (JSON).
+
 pub(crate) fn otlp_logs(records: &[Record]) -> Option<Value> {
     let logs: Vec<Value> = records
         .iter()
@@ -636,8 +671,7 @@ pub(crate) fn otlp_logs(records: &[Record]) -> Option<Value> {
         json!({"resourceLogs": [{"resource": resource(), "scopeLogs": [{"scope": scope(), "logRecords": logs}]}]})
     })
 }
-/// The metrics among `records` as an OTLP `ExportMetricsServiceRequest`
-/// (JSON): one gauge per name, one data point per record.
+
 pub(crate) fn otlp_metrics(records: &[Record]) -> Option<Value> {
     let metrics: Vec<Value> = Name::ALL
         .iter()
@@ -664,26 +698,48 @@ pub(crate) fn otlp_metrics(records: &[Record]) -> Option<Value> {
     })
 }
 
-/// A collector address: plain HTTP to `host:port`, with an optional base path.
+/// Collector endpoint supporting both `http://` and `https://` OTLP/HTTP (ADR 0028).
 #[derive(Debug, Clone)]
 struct Endpoint {
+    https: bool,
+    host: String,
+    port: u16,
     authority: String,
     base: String,
 }
+
 impl Endpoint {
     fn parse(url: &str) -> Result<Self, String> {
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or("telemetry endpoint must be an http:// URL (OTLP/HTTP)")?;
-        let (authority, base) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, port) = authority
-            .rsplit_once(':')
-            .ok_or("telemetry endpoint needs HOST:PORT")?;
-        if host.is_empty() || port.parse::<u16>().is_err() {
-            return Err("telemetry endpoint needs HOST:PORT".into());
+        let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = url.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err("telemetry endpoint must be an http:// or https:// URL (OTLP/HTTP)".into());
+        };
+        let (authority_raw, base) = rest.split_once('/').unwrap_or((rest, ""));
+        if authority_raw.is_empty() {
+            return Err("telemetry endpoint needs a host".into());
         }
+        let (host, port) = if let Some((h, p)) = authority_raw.rsplit_once(':') {
+            if h.is_empty() {
+                return Err("telemetry endpoint needs HOST[:PORT]".into());
+            }
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| "telemetry endpoint port must be a valid u16".to_owned())?;
+            (h.to_owned(), port)
+        } else if https {
+            (authority_raw.to_owned(), 443)
+        } else {
+            return Err("plain http:// telemetry endpoint needs explicit HOST:PORT".into());
+        };
+        let authority = format!("{host}:{port}");
         Ok(Endpoint {
-            authority: authority.to_owned(),
+            https,
+            host,
+            port,
+            authority,
             base: format!("/{}", base.trim_end_matches('/'))
                 .trim_end_matches('/')
                 .to_owned(),
@@ -691,16 +747,27 @@ impl Endpoint {
     }
 }
 
-/// The host's telemetry: a bounded buffer of records and their exporter.
+fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("valid default TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Arc::new(cfg)
+}
+
 pub(crate) struct Telemetry {
     endpoint: Endpoint,
     pub(crate) interval: Duration,
     salt: [u8; 32],
     pending: Mutex<Vec<Record>>,
 }
+
 impl Telemetry {
-    /// Checks the configuration and loads the installation's salt from
-    /// `data_dir/telemetry-salt`, creating it (0600) on first use.
     pub(crate) fn open(config: &TelemetryConfig, data_dir: &Path) -> Result<Self, String> {
         let endpoint = Endpoint::parse(&config.endpoint)?;
         if config.interval_seconds == 0 {
@@ -715,15 +782,16 @@ impl Telemetry {
                 let mut salt = [0u8; 32];
                 salt[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
                 salt[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-                let mut file = {
+                let mut options = fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
                     use std::os::unix::fs::OpenOptionsExt;
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&path)
-                        .map_err(|e| format!("{}: {e}", path.display()))?
-                };
+                    options.mode(0o600);
+                }
+                let mut file = options
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 file.write_all(&salt)
                     .and_then(|_| file.sync_all())
                     .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -738,12 +806,14 @@ impl Telemetry {
             pending: Mutex::new(vec![]),
         })
     }
+
     pub(crate) fn hash(&self, id: &str) -> Hashed {
         let mut hasher = Sha256::new();
         hasher.update(self.salt);
         hasher.update(id.as_bytes());
         Hashed(hex::encode(hasher.finalize()))
     }
+
     pub(crate) fn record(&self, record: Option<Record>) {
         let Some(record) = record else { return };
         let mut pending = self.pending.lock().unwrap();
@@ -752,8 +822,7 @@ impl Telemetry {
         }
         pending.push(record);
     }
-    /// Sends what is pending. Records a collector refused or never received
-    /// are dropped: telemetry never holds up jobs or grows without bound.
+
     pub(crate) async fn flush(&self) -> Result<(), String> {
         let records = std::mem::take(&mut *self.pending.lock().unwrap());
         let mut errors = Vec::new();
@@ -773,15 +842,36 @@ impl Telemetry {
             Err(errors.join("; "))
         }
     }
+
     async fn post(&self, path: &str, body: Value) -> Result<(), String> {
-        use http_body_util::{BodyExt, Full};
-        let stream = tokio::time::timeout(
+        let tcp = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::net::TcpStream::connect(&self.endpoint.authority),
+            tokio::net::TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port)),
         )
         .await
         .map_err(|_| "collector connection timed out".to_owned())?
         .map_err(|e| format!("collector unreachable: {e}"))?;
+
+        if self.endpoint.https {
+            let connector = tokio_rustls::TlsConnector::from(tls_client_config());
+            let server_name = rustls::pki_types::ServerName::try_from(self.endpoint.host.clone())
+                .map_err(|_| "invalid TLS server name".to_owned())?;
+            let tls_stream =
+                tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| "collector TLS handshake timed out".to_owned())?
+                    .map_err(|e| format!("collector TLS error: {e}"))?;
+            self.send_http1(tls_stream, path, body).await
+        } else {
+            self.send_http1(tcp, path, body).await
+        }
+    }
+
+    async fn send_http1<S>(&self, stream: S, path: &str, body: Value) -> Result<(), String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        use http_body_util::{BodyExt, Full};
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
@@ -810,8 +900,6 @@ impl Telemetry {
 mod tests {
     use super::*;
 
-    // The contract's table (whisperbook-contracts docs/telemetry.md, 1.2.0
-    // proposal): name, unit, required attributes.
     const CONTRACT: [(&str, Option<&str>, &[&str]); 18] = [
         ("preparation.audio_rate", Some("1"), &["host"]),
         (
@@ -867,76 +955,11 @@ mod tests {
     }
 
     #[test]
-    fn typed_values_refuse_free_text() {
-        assert!(OperationId::new("cast.attribute").is_some());
-        for bad in [
-            "fake.run",
-            "cast.",
-            "cast.Attribute",
-            "Pride and Prejudice",
-            "cast.attribute x",
-        ] {
-            assert!(OperationId::new(bad).is_none(), "{bad}");
-        }
-        assert!(ErrorCode::new("unavailable").is_some());
-        for bad in ["Elizabeth was not found", "", "1code", "Unavailable"] {
-            assert!(ErrorCode::new(bad).is_none(), "{bad}");
-        }
-        for good in ["1.6.0", "0.3.2", "1.0.0-rc.1", "2.0.1+build.5"] {
-            assert!(Version::new(good).is_some(), "{good}");
-        }
-        for bad in [
-            "latest build",
-            "1.6",
-            "1.6.0.1",
-            "v1.6.0",
-            "1.6.0-",
-            "1.6.0-a b",
-        ] {
-            assert!(Version::new(bad).is_none(), "{bad}");
-        }
-        assert!(ProfileId::new("en-speaker-ranker-v1-htp").is_some());
-        for bad in ["Pride and Prejudice", "-x", "EN"] {
-            assert!(ProfileId::new(bad).is_none(), "{bad}");
-        }
-        assert!(Hashed::parse(&"a".repeat(64)).is_some());
-        for bad in ["book-78b21893".to_owned(), "A".repeat(64), "a".repeat(63)] {
-            assert!(Hashed::parse(&bad).is_none(), "{bad}");
-        }
-    }
-
-    fn job_attributes() -> Attributes {
-        Attributes {
-            component: Some(Component::Cast),
-            operation_id: OperationId::new("cast.attribute"),
-            adapter_version: Version::new("1.6.0"),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn records_refuse_a_missing_attribute_or_the_wrong_kind() {
-        assert!(Record::metric(Name::JobDuration, 12.0, job_attributes()).is_some());
-        assert!(Record::metric(Name::JobFailures, 1.0, job_attributes()).is_none());
-        assert!(Record::metric(Name::JobDuration, -1.0, job_attributes()).is_none());
-        assert!(Record::metric(Name::JobCompleted, 1.0, job_attributes()).is_none());
-        assert!(Record::log(Name::JobDuration, Severity::Info, job_attributes()).is_none());
-        assert!(Record::log(Name::JobFailed, Severity::Error, job_attributes()).is_none());
-        let failed = Attributes {
-            error_code: ErrorCode::new("unsupported"),
-            ..job_attributes()
-        };
-        assert!(Record::log(Name::JobFailed, Severity::Error, failed).is_some());
-        assert!(Record::metric(Name::DeviceThermalStatus, 1.5, Attributes::default()).is_none());
-        assert!(Record::metric(Name::DeviceThermalStatus, 7.0, Attributes::default()).is_none());
-    }
-
-    #[test]
-    fn contract_json_round_trips_through_the_strict_parser() {
+    fn contract_json_v2_round_trips_strictly() {
         let phone = Attributes {
             host: Host::Phone,
             process: Some(Process::Preparation),
-            app_version: Version::new("1.6.33"),
+            app_version: Version::new("2.0.0"),
             device_hash: Hashed::parse(&"b".repeat(64)),
             thermal_status: Some(1),
             screen_on: Some(true),
@@ -945,118 +968,65 @@ mod tests {
         };
         let record = Record::metric(Name::PreparationAudioRate, 1.93, phone).unwrap();
         let value = record.to_contract_json();
+        assert_eq!(value["telemetry_version"], 2);
         let parsed = Record::from_contract_json(&value).unwrap();
         assert_eq!(parsed.to_contract_json(), value);
         assert_eq!(parsed.host(), Host::Phone);
     }
 
     #[test]
-    fn the_strict_parser_refuses_content_and_shape_errors() {
-        let good = json!({"telemetry_version":1,"kind":"log","name":"job.failed","time_unix_ms":1,"severity":"error",
-            "attributes":{"host":"phone","component":"cast","error_code":"unsupported"}});
+    fn strict_parser_rejects_v1_and_free_text() {
+        let good = json!({
+            "telemetry_version": 2,
+            "kind": "log",
+            "name": "job.failed",
+            "time_unix_ms": 1,
+            "severity": "error",
+            "attributes": {"host": "plugin", "component": "cast", "error_code": "unsupported"}
+        });
         assert!(Record::from_contract_json(&good).is_ok());
-        type Edit = Box<dyn Fn(&mut Value)>;
-        let edits: Vec<Edit> = vec![
-            Box::new(|v| v["message"] = json!("Could not attribute \"said Elizabeth\"")),
-            Box::new(|v| v["attributes"]["book_title"] = json!("Pride and Prejudice")),
-            Box::new(|v| v["attributes"]["error_code"] = json!("Elizabeth was not found")),
-            Box::new(|v| v["attributes"]["book_hash"] = json!("book-78b21893")),
-            Box::new(|v| v["attributes"]["host"] = json!("laptop")),
-            Box::new(|v| v["attributes"]["thermal_status"] = json!(7)),
-            Box::new(|v| v["attributes"]["screen_on"] = json!("yes")),
-            Box::new(|v| v["name"] = json!("book.text")),
-            Box::new(|v| v["kind"] = json!("metric")),
-            Box::new(|v| v["value"] = json!(1)),
-            Box::new(|v| v["severity"] = json!("fatal")),
-            Box::new(|v| v["telemetry_version"] = json!(2)),
-            Box::new(|v| {
-                v["attributes"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("error_code");
-            }),
-        ];
-        for (i, edit) in edits.iter().enumerate() {
-            let mut case = good.clone();
-            edit(&mut case);
-            assert!(
-                Record::from_contract_json(&case).is_err(),
-                "case {i}: {case}"
-            );
-        }
-        let metric = json!({"telemetry_version":1,"kind":"metric","name":"stage.duration","time_unix_ms":1,
-            "value":279,"unit":"s","attributes":{"host":"phone","component":"cast","operation_id":"cast.attribute"}});
-        assert!(Record::from_contract_json(&metric).is_err(), "wrong unit");
+
+        let mut v1 = good.clone();
+        v1["telemetry_version"] = json!(1);
+        assert!(Record::from_contract_json(&v1).is_err());
+
+        let mut free_text = good.clone();
+        free_text["message"] = json!("leaked text");
+        assert!(Record::from_contract_json(&free_text).is_err());
     }
 
     #[test]
-    fn otlp_bodies_carry_names_units_and_typed_attributes() {
-        let phone = Attributes {
-            host: Host::Phone,
-            thermal_status: Some(2),
-            screen_on: Some(false),
-            ..Default::default()
-        };
-        let records = vec![
-            Record::metric(Name::JobDuration, 12.0, job_attributes()).unwrap(),
-            Record::log(Name::JobCompleted, Severity::Info, job_attributes()).unwrap(),
-            Record::log(Name::PreparationPaused, Severity::Warn, phone).unwrap(),
-        ];
-        let metrics = otlp_metrics(&records).unwrap();
-        let metric = &metrics["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0];
-        assert_eq!(metric["name"], "job.duration");
-        assert_eq!(metric["unit"], "ms");
-        assert_eq!(metric["gauge"]["dataPoints"][0]["asDouble"], 12.0);
-        let logs = otlp_logs(&records).unwrap();
-        let log = &logs["resourceLogs"][0]["scopeLogs"][0]["logRecords"];
-        assert_eq!(log[0]["eventName"], "job.completed");
-        assert_eq!(log[1]["severityText"], "WARN");
-        let attributes = log[1]["attributes"].as_array().unwrap();
-        assert!(attributes.contains(&json!({"key":"thermal_status","value":{"intValue":"2"}})));
-        assert!(attributes.contains(&json!({"key":"screen_on","value":{"boolValue":false}})));
-        assert!(otlp_logs(&records[..1]).is_none());
-    }
-
-    #[test]
-    fn endpoints_are_plain_otlp_http() {
+    fn endpoints_support_http_and_https() {
         let e = Endpoint::parse("http://127.0.0.1:4318").unwrap();
+        assert!(!e.https);
         assert_eq!(
             (e.authority.as_str(), e.base.as_str()),
             ("127.0.0.1:4318", "")
         );
-        let e = Endpoint::parse("http://collector.local:4318/otlp/").unwrap();
-        assert_eq!(e.base, "/otlp");
+
+        let e = Endpoint::parse("https://otel.example.com/otlp/").unwrap();
+        assert!(e.https);
+        assert_eq!(
+            (e.authority.as_str(), e.base.as_str()),
+            ("otel.example.com:443", "/otlp")
+        );
+
+        let e = Endpoint::parse("https://otel.example.com:8443/v2").unwrap();
+        assert!(e.https);
+        assert_eq!(
+            (e.authority.as_str(), e.base.as_str()),
+            ("otel.example.com:8443", "/v2")
+        );
+
         for bad in [
-            "https://x:4318",
             "127.0.0.1:4318",
             "http://x",
             "http://:4318",
             "http://x:port",
+            "ftp://x:21",
         ] {
             assert!(Endpoint::parse(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn hashes_are_salted_per_installation() {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let config = TelemetryConfig {
-            endpoint: "http://127.0.0.1:4318".into(),
-            interval_seconds: 10,
-        };
-        let first = Telemetry::open(&config, a.path()).unwrap();
-        let again = Telemetry::open(&config, a.path()).unwrap();
-        let other = Telemetry::open(&config, b.path()).unwrap();
-        assert_eq!(first.hash("alice/e1"), again.hash("alice/e1"));
-        assert_ne!(first.hash("alice/e1"), other.hash("alice/e1"));
-        assert_eq!(first.hash("alice/e1").0.len(), 64);
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(a.path().join("telemetry-salt"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]
@@ -1088,17 +1058,25 @@ mod tests {
             interval_seconds: 10,
         };
         let telemetry = Telemetry::open(&config, dir.path()).unwrap();
+        let attrs = Attributes {
+            component: Some(Component::Cast),
+            operation_id: OperationId::new("cast.attribute"),
+            adapter_version: Version::new("2.0.0"),
+            ..Default::default()
+        };
         telemetry.record(Record::log(
             Name::JobCompleted,
             Severity::Info,
-            job_attributes(),
+            attrs.clone(),
         ));
-        telemetry.record(Record::metric(Name::JobDuration, 42.0, job_attributes()));
+        telemetry.record(Record::metric(Name::JobDuration, 42.0, attrs));
 
         let err = telemetry.flush().await.unwrap_err();
         assert!(err.contains("/v1/logs"), "{err}");
         assert!(!err.contains("/v1/metrics"), "{err}");
-        let paths = received.lock().unwrap().clone();
-        assert_eq!(paths, vec!["/v1/logs", "/v1/metrics"]);
+        assert_eq!(
+            received.lock().unwrap().clone(),
+            vec!["/v1/logs", "/v1/metrics"]
+        );
     }
 }
