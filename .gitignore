@@ -3,3 +3,4 @@
 *.db*
 *.pem
 config.local.json
+.DS_Store

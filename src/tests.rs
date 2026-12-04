@@ -2774,3 +2774,290 @@ async fn a_server_without_telemetry_refuses_relays() {
         (StatusCode::CONFLICT, json!("telemetry_off"))
     );
 }
+
+#[tokio::test]
+async fn paired_bearer_token_is_hashed_and_not_stored_in_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = Host::open(config(&data)).unwrap();
+    let (status, paired) = pair_invite(&host, "phone-hashed").await;
+    assert_eq!(status, StatusCode::OK);
+    let token = paired["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        call(&host, "GET", "/v1/capabilities", Some(&token), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    {
+        let db = host.inner.db.lock().unwrap();
+        let stored: String = db
+            .query_row(
+                "SELECT token_sha256 FROM paired_clients WHERE client='phone-hashed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, digest(token.as_bytes()));
+        assert_ne!(stored, token);
+    }
+    drop(host);
+    for entry in fs::read_dir(&data).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !bytes.windows(token.len()).any(|w| w == token.as_bytes()),
+                "raw bearer token found in {path:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_plaintext_paired_clients_migrate_to_hashed_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let raw_token = "legacy-plaintext-bearer-token-0123456789abcdef";
+    {
+        let db = Connection::open(data.join("ledger.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE paired_clients (client TEXT PRIMARY KEY, token TEXT UNIQUE, books TEXT);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO paired_clients(client,token,books) VALUES('legacy-phone',?,'[\"book-a\"]')",
+            [raw_token],
+        )
+        .unwrap();
+    }
+    let host = Host::open(config(&data)).unwrap();
+    assert_eq!(
+        call(
+            &host,
+            "GET",
+            "/v1/capabilities",
+            Some(raw_token),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    {
+        let db = host.inner.db.lock().unwrap();
+        let stored: String = db
+            .query_row(
+                "SELECT token_sha256 FROM paired_clients WHERE client='legacy-phone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, digest(raw_token.as_bytes()));
+    }
+    // Raw token must already be gone from on-disk SQLite/WAL files while host is still running.
+    for entry in fs::read_dir(&data).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !bytes
+                    .windows(raw_token.len())
+                    .any(|w| w == raw_token.as_bytes()),
+                "legacy raw bearer token still present while running in {path:?}"
+            );
+        }
+    }
+    drop(host);
+    // Re-opening is idempotent and raw token is gone from the SQLite file.
+    for entry in fs::read_dir(&data).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !bytes
+                    .windows(raw_token.len())
+                    .any(|w| w == raw_token.as_bytes()),
+                "legacy raw bearer token still present in {path:?}"
+            );
+        }
+    }
+    let host = Host::open(config(&data)).unwrap();
+    assert_eq!(
+        call(
+            &host,
+            "GET",
+            "/v1/capabilities",
+            Some(raw_token),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn body_limit_is_scoped_to_artifact_uploads() {
+    let (_dir, host) = fixture_with(json!({
+        "max_artifact_bytes": 2 * 1024 * 1024,
+        "pairing_token": "body-limit-pairing-token-1234"
+    }));
+    let oversize_json = vec![b' '; MAX_JSON_BODY_BYTES + 1024];
+    for (uri, auth) in [
+        ("/v1/pair", None),
+        ("/v1/executions", Some(ALICE)),
+        ("/v1/telemetry", Some(ALICE)),
+    ] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = auth {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let resp = host
+            .router()
+            .oneshot(req.body(Body::from(oversize_json.clone())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+    }
+    // PUT /v1/artifacts/{hash} accepts > 1 MiB up to max_artifact_bytes (2 MiB).
+    let medium = vec![b'a'; MAX_JSON_BODY_BYTES + 256 * 1024];
+    assert_eq!(put(&host, ALICE, "book-a", &medium).await, StatusCode::OK);
+    // PUT /v1/artifacts/{hash} rejects > max_artifact_bytes.
+    let too_big = vec![b'b'; 2 * 1024 * 1024 + 1024];
+    assert_eq!(
+        put(&host, ALICE, "book-a", &too_big).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[tokio::test]
+async fn pair_failures_are_rate_limited_per_ip_and_globally() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open(config_with(
+        &dir.path().join("data"),
+        json!({"pairing_token": "valid-pairing-token-123456"}),
+    ))
+    .unwrap();
+    let ip_a: SocketAddr = "10.0.0.1:40000".parse().unwrap();
+    let ip_b: SocketAddr = "10.0.0.2:40001".parse().unwrap();
+
+    let pair_from = |addr: SocketAddr, body: Value| {
+        let router = host.router();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/pair")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(addr));
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    let bad_body = json!({"pairing_token": "wrong-token-1234567890", "client_id": "probe"});
+    for _ in 0..PAIR_MAX_FAILURES_PER_IP {
+        let (status, _) = pair_from(ip_a, bad_body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    // IP A is now throttled even with a valid pairing token.
+    let valid_body = json!({"pairing_token": "valid-pairing-token-123456", "client_id": "legit-a"});
+    let (status, body) = pair_from(ip_a, valid_body).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "rate_limited");
+
+    // IP B is unaffected and can pair normally.
+    let invite = create_invite(&host.inner.config, "legit-b").unwrap();
+    let (status, _) = pair_from(
+        ip_b,
+        json!({"pairing_token": invite_token(&invite), "client_id": "legit-b"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Verify sliding-window expiration, global cap, and bounded IP tracking.
+    let mut throttle = PairThrottle::default();
+    let t0 = Instant::now();
+    let a: IpAddr = "192.0.2.1".parse().unwrap();
+    for _ in 0..PAIR_MAX_FAILURES_PER_IP {
+        assert!(throttle.check_at(Some(a), t0).is_ok());
+        throttle.record_failure_at(Some(a), t0);
+    }
+    assert_eq!(
+        throttle.check_at(Some(a), t0).unwrap_err().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let after_window = t0 + PAIR_WINDOW + Duration::from_secs(1);
+    assert!(throttle.check_at(Some(a), after_window).is_ok());
+
+    // Global cap blocks a fresh IP after PAIR_MAX_FAILURES_GLOBAL failures across distinct IPs.
+    let t1 = after_window;
+    for i in 0..PAIR_MAX_FAILURES_GLOBAL {
+        let ip = IpAddr::from([198, 51, 100, (i % 250) as u8]);
+        throttle.record_failure_at(Some(ip), t1);
+    }
+    let fresh: IpAddr = "203.0.113.99".parse().unwrap();
+    assert_eq!(
+        throttle.check_at(Some(fresh), t1).unwrap_err().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(
+        throttle
+            .check_at(Some(fresh), t1 + PAIR_WINDOW + Duration::from_secs(1))
+            .is_ok()
+    );
+
+    // Bounded IP map never grows past MAX_PAIR_TRACKED_IPS.
+    let t2 = t1 + PAIR_WINDOW + Duration::from_secs(2);
+    for i in 0..(MAX_PAIR_TRACKED_IPS + 50) {
+        let ip = IpAddr::from([10, 0, (i / 256) as u8, (i % 256) as u8]);
+        throttle.record_failure_at(Some(ip), t2);
+    }
+    assert!(throttle.by_ip.len() <= MAX_PAIR_TRACKED_IPS);
+}
+
+#[cfg(unix)]
+#[test]
+fn sensitive_files_and_ledger_have_strict_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let cfg = config(&data);
+    // create_invite on a fresh directory creates 0o700 dir and 0o600 ledger.
+    create_invite(&cfg, "early-phone").unwrap();
+    assert_eq!(
+        fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(data.join("ledger.sqlite3"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let host = Host::open(cfg).unwrap();
+    let (_cert, key) = host.tls_files().unwrap();
+    assert_eq!(
+        fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let obj = data.join("ro-test");
+    atomic_object(&obj, b"immutable").unwrap();
+    assert_eq!(
+        fs::metadata(&obj).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+}

@@ -3,10 +3,10 @@ mod strict_json;
 mod telemetry;
 pub mod worker;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, Path, Query, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -17,14 +17,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use telemetry::TelemetryConfig;
 use telemetry::{
@@ -32,7 +32,7 @@ use telemetry::{
     Telemetry, Version,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 
@@ -236,6 +236,8 @@ struct Inner {
     module_files: HashMap<String, Vec<(PathBuf, FileIdentity)>>,
     /// Present when `telemetry` is configured.
     telemetry: Option<Telemetry>,
+    /// Bounded sliding-window failure throttle for unauthenticated `POST /v1/pair`.
+    pair_throttle: Mutex<PairThrottle>,
     // Declared last so SQLite is closed before the directory lock is released.
     _lock: HostLock,
 }
@@ -332,6 +334,103 @@ fn forbidden() -> ApiError {
         status: StatusCode::FORBIDDEN,
         code: "forbidden",
         message: "Scope does not grant this resource".into(),
+    }
+}
+fn rate_limited() -> ApiError {
+    ApiError {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        code: "rate_limited",
+        message: "Too many failed pairing attempts; try again later".into(),
+    }
+}
+const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
+const PAIR_WINDOW: Duration = Duration::from_secs(60);
+const PAIR_MAX_FAILURES_PER_IP: usize = 5;
+const PAIR_MAX_FAILURES_GLOBAL: usize = 20;
+const MAX_PAIR_TRACKED_IPS: usize = 1024;
+
+#[derive(Default)]
+struct PairThrottle {
+    by_ip: HashMap<Option<IpAddr>, VecDeque<Instant>>,
+    global: VecDeque<Instant>,
+}
+
+impl PairThrottle {
+    fn prune_queue(q: &mut VecDeque<Instant>, cutoff: Instant) {
+        while q.front().is_some_and(|&t| t <= cutoff) {
+            q.pop_front();
+        }
+    }
+
+    fn check_at(&mut self, ip: Option<IpAddr>, now: Instant) -> Result<(), ApiError> {
+        let cutoff = now.checked_sub(PAIR_WINDOW);
+        if let Some(cutoff) = cutoff {
+            Self::prune_queue(&mut self.global, cutoff);
+        }
+        if self.global.len() >= PAIR_MAX_FAILURES_GLOBAL {
+            return Err(rate_limited());
+        }
+        if let Some(entries) = self.by_ip.get_mut(&ip) {
+            if let Some(cutoff) = cutoff {
+                Self::prune_queue(entries, cutoff);
+            }
+            if entries.len() >= PAIR_MAX_FAILURES_PER_IP {
+                return Err(rate_limited());
+            }
+            if entries.is_empty() {
+                self.by_ip.remove(&ip);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_failure_at(&mut self, ip: Option<IpAddr>, now: Instant) {
+        let cutoff = now.checked_sub(PAIR_WINDOW);
+        if let Some(cutoff) = cutoff {
+            Self::prune_queue(&mut self.global, cutoff);
+        }
+        self.global.push_back(now);
+
+        if !self.by_ip.contains_key(&ip) && self.by_ip.len() >= MAX_PAIR_TRACKED_IPS {
+            if let Some(cutoff) = cutoff {
+                self.by_ip.retain(|_, q| {
+                    Self::prune_queue(q, cutoff);
+                    !q.is_empty()
+                });
+            }
+            if self.by_ip.len() >= MAX_PAIR_TRACKED_IPS
+                && let Some(oldest_key) = self
+                    .by_ip
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied())
+                    .map(|(k, _)| *k)
+            {
+                self.by_ip.remove(&oldest_key);
+            }
+        }
+        let entries = self.by_ip.entry(ip).or_default();
+        if let Some(cutoff) = cutoff {
+            Self::prune_queue(entries, cutoff);
+        }
+        entries.push_back(now);
+    }
+}
+
+struct PeerIp(Option<IpAddr>);
+
+impl<S> FromRequestParts<S> for PeerIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip()),
+        ))
     }
 }
 fn book_deleting() -> ApiError {
@@ -522,6 +621,91 @@ fn migrate_retention(db: &mut Connection) -> Result<(), ApiError> {
     .map_err(internal)?;
     tx.commit().map_err(internal)
 }
+/// Migrates `paired_clients` from plaintext `token` storage to SHA-256 hashes
+/// (`token_sha256`), preserving all paired clients seamlessly. Idempotent.
+fn migrate_paired_tokens(db: &mut Connection) -> Result<(), ApiError> {
+    let columns: Vec<String> = {
+        let mut stmt = db
+            .prepare("PRAGMA table_info(paired_clients)")
+            .map_err(internal)?;
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?
+    };
+    if !columns.iter().any(|c| c == "token") {
+        return Ok(());
+    }
+    let tx = db.transaction().map_err(internal)?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = {
+        let mut stmt = tx
+            .prepare("SELECT client,token,books FROM paired_clients")
+            .map_err(internal)?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?
+    };
+    tx.execute_batch(
+        "CREATE TABLE paired_clients_v2 (client TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE, books TEXT);",
+    )
+    .map_err(internal)?;
+    for (client, token, books) in rows {
+        let token_sha256 = token.map(|t| digest(t.as_bytes()));
+        tx.execute(
+            "INSERT INTO paired_clients_v2(client,token_sha256,books) VALUES(?,?,?)",
+            params![client, token_sha256, books],
+        )
+        .map_err(internal)?;
+    }
+    tx.execute_batch(
+        "DROP TABLE paired_clients; ALTER TABLE paired_clients_v2 RENAME TO paired_clients;",
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    // Scrub freed pages and truncate WAL so migrated plaintext tokens do not linger while running.
+    db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(internal)?;
+    Ok(())
+}
+/// Creates `dir` with `0o700` on Unix (ensuring `0o700` if it already exists).
+fn ensure_private_dir(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+/// Opens `ledger.sqlite3`, pre-creating it with `0o600` at open time on Unix so
+/// it is never briefly visible with default umask permissions.
+fn open_ledger(path: &std::path::Path) -> Result<Connection, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Connection::open(path)?)
+}
 /// Deletes the executions `keys` with their events, commands and file records.
 fn forget_executions(tx: &Connection, keys: &[String]) -> Result<(), ApiError> {
     for key in keys {
@@ -670,17 +854,9 @@ pub fn create_invite(config: &Config, client: &str) -> Result<Value, Box<dyn std
     if config.clients.iter().any(|c| c.client_id == client) {
         return Err("client is already configured".into());
     }
-    fs::create_dir_all(&config.data_dir)?;
-    let db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
+    ensure_private_dir(&config.data_dir)?;
+    let db = open_ledger(&config.data_dir.join("ledger.sqlite3"))?;
     db.busy_timeout(Duration::from_secs(5))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            config.data_dir.join("ledger.sqlite3"),
-            fs::Permissions::from_mode(0o600),
-        )?;
-    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS invites (token_sha256 TEXT PRIMARY KEY, client TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, consumed INTEGER);")?;
     // Decide the certificate first: a failure must not replace an earlier invite.
     let plan = CertPlan::of(config)?;
@@ -1053,12 +1229,7 @@ impl Host {
                 }
             }
         }
-        fs::create_dir_all(&config.data_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&config.data_dir, fs::Permissions::from_mode(0o700))?;
-        }
+        ensure_private_dir(&config.data_dir)?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1108,15 +1279,7 @@ impl Host {
                 }
             }
         }
-        let mut db = Connection::open(config.data_dir.join("ledger.sqlite3"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(
-                config.data_dir.join("ledger.sqlite3"),
-                fs::Permissions::from_mode(0o600),
-            )?;
-        }
+        let mut db = open_ledger(&config.data_dir.join("ledger.sqlite3"))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS artifacts (hash TEXT PRIMARY KEY, reference TEXT NOT NULL);
@@ -1125,7 +1288,7 @@ impl Host {
         CREATE TABLE IF NOT EXISTS execution_artifacts (execution TEXT, hash TEXT, PRIMARY KEY(execution,hash));
         CREATE TABLE IF NOT EXISTS events (execution TEXT, sequence INTEGER, event TEXT NOT NULL, PRIMARY KEY(execution,sequence));
         CREATE TABLE IF NOT EXISTS commands (execution TEXT, command_id TEXT, request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(execution,command_id));
-        CREATE TABLE IF NOT EXISTS paired_clients (client TEXT PRIMARY KEY, token TEXT UNIQUE, books TEXT);
+        CREATE TABLE IF NOT EXISTS paired_clients (client TEXT PRIMARY KEY, token_sha256 TEXT UNIQUE, books TEXT);
         CREATE TABLE IF NOT EXISTS client_books (client TEXT, book TEXT, state TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(client,book));
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS invites (token_sha256 TEXT PRIMARY KEY, client TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, consumed INTEGER);")?;
@@ -1142,6 +1305,7 @@ impl Host {
         migrate_execution_keys(&mut db, &config.data_dir)?;
         migrate_grant_origin(&mut db)?;
         migrate_retention(&mut db)?;
+        migrate_paired_tokens(&mut db)?;
         let mut files = HashMap::new();
         for m in &config.modules {
             let identities = module_files(m)
@@ -1158,6 +1322,7 @@ impl Host {
             inner: Arc::new(Inner {
                 module_files: files,
                 telemetry,
+                pair_throttle: Mutex::new(PairThrottle::default()),
                 config,
                 db: Mutex::new(db),
                 capabilities: Mutex::new(vec![]),
@@ -1365,7 +1530,14 @@ impl Host {
     pub fn router(&self) -> Router {
         let protected = Router::new()
             .route("/v1/capabilities", get(capabilities))
-            .route("/v1/artifacts/{hash}", get(get_artifact).put(put_artifact))
+            .route(
+                "/v1/artifacts/{hash}",
+                axum::routing::put(put_artifact)
+                    .layer(axum::extract::DefaultBodyLimit::max(
+                        self.inner.config.max_artifact_bytes,
+                    ))
+                    .get(get_artifact),
+            )
             .route("/v1/books", post(create_book))
             .route("/v1/books/{id}", axum::routing::delete(delete_book))
             .route("/v1/executions", post(submit))
@@ -1383,9 +1555,7 @@ impl Host {
         Router::new()
             .merge(protected)
             .route("/v1/pair", post(pair))
-            .layer(axum::extract::DefaultBodyLimit::max(
-                self.inner.config.max_artifact_bytes,
-            ))
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
             .with_state(self.clone())
     }
     pub async fn serve(self, http_loopback: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1398,11 +1568,15 @@ impl Host {
         if http_loopback {
             eprintln!("TEST HTTP listening on {bind}");
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            axum::serve(listener, self.router())
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await?;
+            axum::serve(
+                listener,
+                self.router()
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
         } else {
             let (cert, key) = self.tls_files()?;
             let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
@@ -1415,7 +1589,10 @@ impl Host {
             });
             axum_server::bind_rustls(bind, tls)
                 .handle(handle)
-                .serve(self.router().into_make_service())
+                .serve(
+                    self.router()
+                        .into_make_service_with_connect_info::<SocketAddr>(),
+                )
                 .await?;
         }
         for worker in workers {
@@ -1435,11 +1612,6 @@ impl Host {
             }
             let generated = dev_certificate(&self.inner.config.dev_cert_names)?;
             atomic_file(&key, generated.key_pair.serialize_pem().as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
-            }
             atomic_file(&cert, generated.cert.pem().as_bytes())?;
             atomic_file(names_file, wanted.as_bytes())?;
         }
@@ -1532,9 +1704,10 @@ impl Host {
                 return Ok(c.clone());
             }
         }
+        let supplied_sha256 = digest(supplied.as_bytes());
         let db = self.inner.db.lock().unwrap();
         let mut stmt = db
-            .prepare("SELECT client,token,books FROM paired_clients")
+            .prepare("SELECT client,token_sha256,books FROM paired_clients")
             .map_err(internal)?;
         let rows = stmt
             .query_map([], |r| {
@@ -1546,11 +1719,11 @@ impl Host {
             })
             .map_err(internal)?;
         for row in rows {
-            let (id, token, books) = row.map_err(internal)?;
-            if constant_eq(token.as_bytes(), supplied.as_bytes()) {
+            let (id, token_sha256, books) = row.map_err(internal)?;
+            if constant_eq(token_sha256.as_bytes(), supplied_sha256.as_bytes()) {
                 return Ok(Client {
                     client_id: id,
-                    token,
+                    token: String::new(),
                     book_ids: serde_json::from_str(&books).map_err(internal)?,
                 });
             }
@@ -1656,10 +1829,11 @@ impl Host {
 }
 async fn authorize(
     State(host): State<Host>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<Response, ApiError> {
-    host.authenticate(request.headers())?;
+    let client = host.authenticate(request.headers())?;
+    request.extensions_mut().insert(client);
     Ok(next.run(request).await)
 }
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1678,21 +1852,24 @@ fn atomic_object(path: &std::path::Path, bytes: &[u8]) -> Result<(), ApiError> {
 }
 fn atomic_file_mode(path: &std::path::Path, bytes: &[u8], mode: u32) -> Result<(), ApiError> {
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(internal)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode))
-            .map_err(internal)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
     }
-    file.write_all(bytes).map_err(internal)?;
-    file.sync_all().map_err(internal)?;
+    let mut file = options.open(&tmp).map_err(internal)?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(internal(e));
+    }
     drop(file);
-    fs::rename(&tmp, path).map_err(internal)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(internal(e));
+    }
     if let Some(parent) = path.parent() {
         fs::File::open(parent)
             .and_then(|f| f.sync_all())
@@ -1776,8 +1953,32 @@ struct PairRequest {
     pairing_token: String,
     client_id: String,
 }
-async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, ApiError> {
-    let request: PairRequest = decode_json(&bytes)?;
+async fn pair(
+    State(host): State<Host>,
+    PeerIp(ip): PeerIp,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    host.inner
+        .pair_throttle
+        .lock()
+        .unwrap()
+        .check_at(ip, Instant::now())?;
+    match pair_inner(&host, &bytes) {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            if err.status.is_client_error() {
+                host.inner
+                    .pair_throttle
+                    .lock()
+                    .unwrap()
+                    .record_failure_at(ip, Instant::now());
+            }
+            Err(err)
+        }
+    }
+}
+fn pair_inner(host: &Host, bytes: &[u8]) -> Result<Json<Value>, ApiError> {
+    let request: PairRequest = decode_json(bytes)?;
     let token_sha256 = digest(request.pairing_token.as_bytes());
     let invited = host
         .inner
@@ -1882,20 +2083,21 @@ async fn pair(State(host): State<Host>, bytes: Bytes) -> Result<Json<Value>, Api
         }
         (host.inner.config.pairing_book_ids.clone(), false)
     };
+    let bearer_sha256 = digest(token.as_bytes());
     if rotated {
         // The old token stops working when this commits; the client keeps its
         // books, grants and executions.
         tx.execute(
-            "UPDATE paired_clients SET token=? WHERE client=?",
-            params![token, request.client_id],
+            "UPDATE paired_clients SET token_sha256=? WHERE client=?",
+            params![bearer_sha256, request.client_id],
         )
         .map_err(internal)?;
     } else {
         tx.execute(
-            "INSERT INTO paired_clients VALUES(?,?,?)",
+            "INSERT INTO paired_clients(client,token_sha256,books) VALUES(?,?,?)",
             params![
                 request.client_id,
-                token,
+                bearer_sha256,
                 serde_json::to_string(&books).map_err(internal)?
             ],
         )
@@ -1917,19 +2119,17 @@ struct BookRequest {
 }
 async fn create_book(
     State(host): State<Host>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
     bytes: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let client = host.authenticate(&headers)?;
     let request: BookRequest = decode_json(&bytes)?;
     host.create_book_for(&client, &request.book_id).map(Json)
 }
 async fn delete_book(
     State(host): State<Host>,
     Path(book): Path<String>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
 ) -> Result<Json<Value>, ApiError> {
-    let client = host.authenticate(&headers)?;
     host.delete_book_for(&client, &book).map(Json)
 }
 impl Host {
@@ -2014,9 +2214,8 @@ impl Host {
 }
 async fn capabilities(
     State(host): State<Host>,
-    headers: HeaderMap,
+    Extension(_client): Extension<Client>,
 ) -> Result<Json<Value>, ApiError> {
-    host.authenticate(&headers)?;
     let mut features = vec![
         "durable_ledger",
         "explicit_worker_lost_retry",
@@ -2057,10 +2256,10 @@ async fn put_artifact(
     State(host): State<Host>,
     Path(hash): Path<String>,
     Query(q): Query<ArtifactQuery>,
+    Extension(client): Extension<Client>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let client = host.authenticate(&headers)?;
     host.book_scope(&client, &q.book_id)?;
     let reference = ArtifactRef {
         schema_id: hstr(&headers, "x-artifact-schema-id")?.into(),
@@ -2178,9 +2377,9 @@ async fn get_artifact(
     State(host): State<Host>,
     Path(hash): Path<String>,
     Query(q): Query<ArtifactQuery>,
+    Extension(client): Extension<Client>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let client = host.authenticate(&headers)?;
     host.book_scope(&client, &q.book_id)?;
     if !valid_hash(&hash) {
         return Err(missing());
@@ -2362,11 +2561,10 @@ fn validate_request(request: &Value) -> Result<(Vec<ArtifactRef>, String, String
 }
 async fn submit(
     State(host): State<Host>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
     bytes: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let request: SubmitRequest = decode_json(&bytes)?;
-    let client = host.authenticate(&headers)?;
     host.submit_for(&client, request).map(Json)
 }
 /// The entry for the request's operation in `adapter_id`'s held `describe` document.
@@ -2642,10 +2840,9 @@ fn execution_envelope(
 /// the answer names only its position and the rule it breaks.
 async fn relay_telemetry(
     State(host): State<Host>,
-    headers: HeaderMap,
+    Extension(_client): Extension<Client>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    host.authenticate(&headers)?;
     let Some(t) = &host.inner.telemetry else {
         return Err(conflict(
             "telemetry_off",
@@ -2688,17 +2885,15 @@ const MAX_RELAYED_RECORDS: usize = 500;
 async fn delete_execution(
     State(host): State<Host>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
 ) -> Result<Json<Value>, ApiError> {
-    let client = host.authenticate(&headers)?;
     host.delete_execution_for(&client, &id).map(Json)
 }
 async fn snapshot(
     State(host): State<Host>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
 ) -> Result<Json<Value>, ApiError> {
-    let client = host.authenticate(&headers)?;
     let db = host.inner.db.lock().unwrap();
     let key = assert_owner(&db, &client, &id)?;
     execution_envelope(&db, &key, None, host.inner.config.retained_events).map(Json)
@@ -2712,9 +2907,8 @@ async fn observe(
     State(host): State<Host>,
     Path(id): Path<String>,
     Query(q): Query<ObserveQuery>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
 ) -> Result<Json<Value>, ApiError> {
-    let client = host.authenticate(&headers)?;
     let db = host.inner.db.lock().unwrap();
     let key = assert_owner(&db, &client, &id)?;
     execution_envelope(&db, &key, q.cursor, host.inner.config.retained_events).map(Json)
@@ -2729,11 +2923,10 @@ struct ControlRequest {
 async fn control(
     State(host): State<Host>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    Extension(client): Extension<Client>,
     bytes: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let request: ControlRequest = decode_json(&bytes)?;
-    let client = host.authenticate(&headers)?;
     host.control_for(&client, &id, request).map(Json)
 }
 impl Host {
@@ -3357,36 +3550,43 @@ impl Host {
         let deadline = tokio::time::sleep(self.wall_limit());
         tokio::pin!(deadline);
         loop {
+            let limit = (MAX_EVENT_LINE + 1).saturating_sub(line.len()) as u64;
             let next = async {
-                loop {
-                    let mut byte = [0u8; 1];
-                    match stdout.read(&mut byte).await {
-                        Ok(0) => return Ok(line.len()),
-                        Ok(_) => {
-                            line.push(byte[0]);
-                            if line.len() > MAX_EVENT_LINE {
-                                return Err(oversized_event());
-                            }
-                            if byte[0] == b'\n' {
-                                return Ok(line.len());
-                            }
-                        }
-                        Err(e) => return Err(host_io("Could not read the processor's output", e)),
-                    }
-                }
+                (&mut stdout)
+                    .take(limit)
+                    .read_until(b'\n', &mut line)
+                    .await
+                    .map_err(|e| host_io("Could not read the processor's output", e))
             };
             tokio::select! {
                 biased;
-                _=&mut deadline=>{let _=child.kill().await;return Err(wall_limit_exceeded());},
-                _=renew.tick()=>{
-                    if !self.renew(&claim.id,claim.fence)? {let _=child.kill().await;self.fail_attempt(&claim.id,claim.fence,"unavailable","Attempt lease expired; worker lost",true)?;return Ok(Ran::LeaseLost);}
+                _ = &mut deadline => {
+                    let _ = child.kill().await;
+                    return Err(wall_limit_exceeded());
+                }
+                _ = renew.tick() => {
+                    if !self.renew(&claim.id, claim.fence)? {
+                        let _ = child.kill().await;
+                        self.fail_attempt(&claim.id, claim.fence, "unavailable", "Attempt lease expired; worker lost", true)?;
+                        return Ok(Ran::LeaseLost);
+                    }
                     continue;
-                },
-                read=next=>{
-                    if read?==0 {break;}
-                    let accepted=self.accept_event_line(events,&line);
+                }
+                read = next => {
+                    let n = read?;
+                    if line.len() > MAX_EVENT_LINE {
+                        let _ = child.kill().await;
+                        return Err(oversized_event());
+                    }
+                    if n == 0 && line.is_empty() {
+                        break;
+                    }
+                    let accepted = self.accept_event_line(events, &line);
                     line.clear();
-                    if let Err(e)=accepted {let _=child.kill().await;return Err(e);}
+                    if let Err(e) = accepted {
+                        let _ = child.kill().await;
+                        return Err(e);
+                    }
                 }
             }
         }

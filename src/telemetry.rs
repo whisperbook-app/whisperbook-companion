@@ -756,13 +756,22 @@ impl Telemetry {
     /// are dropped: telemetry never holds up jobs or grows without bound.
     pub(crate) async fn flush(&self) -> Result<(), String> {
         let records = std::mem::take(&mut *self.pending.lock().unwrap());
-        if let Some(body) = otlp_logs(&records) {
-            self.post("/v1/logs", body).await?;
+        let mut errors = Vec::new();
+        if let Some(body) = otlp_logs(&records)
+            && let Err(e) = self.post("/v1/logs", body).await
+        {
+            errors.push(format!("/v1/logs: {e}"));
         }
-        if let Some(body) = otlp_metrics(&records) {
-            self.post("/v1/metrics", body).await?;
+        if let Some(body) = otlp_metrics(&records)
+            && let Err(e) = self.post("/v1/metrics", body).await
+        {
+            errors.push(format!("/v1/metrics: {e}"));
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
     async fn post(&self, path: &str, body: Value) -> Result<(), String> {
         use http_body_util::{BodyExt, Full};
@@ -1048,5 +1057,48 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn logs_failure_does_not_skip_metrics_flush() {
+        let received = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let store = received.clone();
+        let app = axum::Router::new().route(
+            "/{*path}",
+            axum::routing::post(move |uri: axum::http::Uri, _body: String| {
+                let store = store.clone();
+                async move {
+                    let path = uri.path().to_owned();
+                    store.lock().unwrap().push(path.clone());
+                    if path == "/v1/logs" {
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "fail")
+                    } else {
+                        (axum::http::StatusCode::OK, "{}")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = TelemetryConfig {
+            endpoint: format!("http://{addr}"),
+            interval_seconds: 10,
+        };
+        let telemetry = Telemetry::open(&config, dir.path()).unwrap();
+        telemetry.record(Record::log(
+            Name::JobCompleted,
+            Severity::Info,
+            job_attributes(),
+        ));
+        telemetry.record(Record::metric(Name::JobDuration, 42.0, job_attributes()));
+
+        let err = telemetry.flush().await.unwrap_err();
+        assert!(err.contains("/v1/logs"), "{err}");
+        assert!(!err.contains("/v1/metrics"), "{err}");
+        let paths = received.lock().unwrap().clone();
+        assert_eq!(paths, vec!["/v1/logs", "/v1/metrics"]);
     }
 }
