@@ -368,7 +368,7 @@ impl Host {
                 || description["adapter_version"] != m.adapter_version
                 || !description["wire_version"]
                     .as_str()
-                    .is_some_and(|v| v.starts_with("2."))
+                    .is_some_and(whisperbook_wire::is_compatible_wire_version)
             {
                 return Err(bad(
                     "module_protocol",

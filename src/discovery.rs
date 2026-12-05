@@ -24,7 +24,7 @@ impl DiscoveryHandle {
         let host_label = format!("{instance}.local.");
         let mut props = HashMap::new();
         props.insert("version".into(), env!("CARGO_PKG_VERSION").into());
-        props.insert("protocol".into(), "2.0.0".into());
+        props.insert("protocol".into(), whisperbook_wire::WIRE_VERSION.into());
         props.insert(
             "sync".into(),
             if config.sync.enabled { "1" } else { "0" }.into(),

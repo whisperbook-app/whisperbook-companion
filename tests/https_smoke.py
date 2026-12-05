@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="companion-v2-tls-") as tmp:
                     with opener.open(req, timeout=1) as resp:
                         health = json.load(resp)
                         assert health["status"] == "ok"
-                        assert health["protocol_version"] == "2.0.0"
+                        assert health["protocol_version"] == "2.1.0"
                         assert health["sync_enabled"] is False
                     break
                 except (OSError, ValueError, urllib.error.URLError):
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix="companion-v2-tls-") as tmp:
             result = call("/v2/pair", pair)
             assert result["book_ids"] == ["synthetic-book"]
             caps = call("/v2/capabilities", token=result["token"])
-            assert caps["protocol_version"] == "2.0.0"
+            assert caps["protocol_version"] == "2.1.0"
             assert "sse_events" in caps["features"]
             assert "blind_e2ee_sync" not in caps["features"]
 
@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory(prefix="companion-v2-tls-") as tmp:
                 {"pairing_token": again["pairing_token"], "client_id": "invited-phone"},
             )
             assert repaired["client_id"] == "invited-phone" and repaired["token"] != paired["token"]
-            assert call("/v2/capabilities", token=repaired["token"])["protocol_version"] == "2.0.0"
+            assert call("/v2/capabilities", token=repaired["token"])["protocol_version"] == "2.1.0"
             refused(paired["token"])
 
             # Revocation drops token cleanly

@@ -214,7 +214,7 @@ async fn healthz_capabilities_and_base_path() {
     let (st, health) = send_json(&app, Method::GET, "/healthz", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(health["status"], "ok");
-    assert_eq!(health["protocol_version"], "2.0.0");
+    assert_eq!(health["protocol_version"], whisperbook_wire::WIRE_VERSION);
     assert_eq!(health["sync_enabled"], false);
 
     // Base-path /whisperbook/healthz also works
@@ -252,7 +252,7 @@ async fn healthz_capabilities_and_base_path() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(caps["protocol_version"], "2.0.0");
+    assert_eq!(caps["protocol_version"], whisperbook_wire::WIRE_VERSION);
     let feats: Vec<&str> = caps["features"]
         .as_array()
         .unwrap()
@@ -356,7 +356,7 @@ async fn streaming_artifacts_range_exists_and_gzip() {
     let mut plain = String::new();
     dec.read_to_string(&mut plain).unwrap();
     let caps: Value = serde_json::from_str(&plain).unwrap();
-    assert_eq!(caps["protocol_version"], "2.0.0");
+    assert_eq!(caps["protocol_version"], whisperbook_wire::WIRE_VERSION);
 
     // 5. Streaming GET with Range: bytes=100-199 -> 206 Partial Content (NOT gzipped even with Accept-Encoding: gzip!)
     let range_req = HttpRequest::builder()

@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "whisperbook-companion"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "whisperbook-wire"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "libc",
  "serde",

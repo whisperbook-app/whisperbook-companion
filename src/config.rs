@@ -204,7 +204,7 @@ impl ModuleKind {
 }
 
 fn default_version() -> String {
-    "2.0.0".into()
+    env!("CARGO_PKG_VERSION").into()
 }
 fn default_max_workers() -> usize {
     1
