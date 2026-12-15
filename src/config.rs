@@ -70,6 +70,33 @@ pub struct Config {
     /// Content-free logs and metrics to an OTLP/HTTP(S) collector; off when absent.
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
+    /// Pinned catalog Model Library & opt-in remote management settings (ADR 0030).
+    #[serde(default)]
+    pub packs: PacksConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacksConfig {
+    /// Allow paired clients to trigger catalog-ID-only `POST /v2/packs/{id}/install` and `DELETE /v2/packs/{id}` (OFF by default per ADR 0030).
+    #[serde(default)]
+    pub allow_remote_management: bool,
+    /// Hard disk cap (bytes) across all unique pack objects stored under `data_dir/packs/objects/`.
+    #[serde(default = "default_max_pack_bytes")]
+    pub max_disk_bytes: u64,
+    /// Optional directory containing additional or override pinned pack catalog `*.json` manifests.
+    #[serde(default)]
+    pub catalog_dir: Option<PathBuf>,
+}
+
+impl Default for PacksConfig {
+    fn default() -> Self {
+        Self {
+            allow_remote_management: false,
+            max_disk_bytes: default_max_pack_bytes(),
+            catalog_dir: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -152,6 +179,9 @@ fn default_max_vault_bytes() -> u64 {
 }
 fn default_max_deltas_per_vault() -> usize {
     100_000
+}
+fn default_max_pack_bytes() -> u64 {
+    4 * 1024 * 1024 * 1024
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -254,6 +284,18 @@ pub(crate) fn validate_config(config: &Config) -> Result<(), Box<dyn std::error:
         || config.max_artifact_bytes == 0
     {
         return Err("invalid host limits".into());
+    }
+    if config.packs.max_disk_bytes == 0 {
+        return Err("packs.max_disk_bytes must be greater than 0".into());
+    }
+    if let Some(dir) = &config.packs.catalog_dir
+        && !dir.is_dir()
+    {
+        return Err(format!(
+            "packs.catalog_dir {} must be an existing directory",
+            dir.display()
+        )
+        .into());
     }
     let _ = normalized_base_path(config.base_path.as_deref())?;
     let mut ids = HashSet::new();

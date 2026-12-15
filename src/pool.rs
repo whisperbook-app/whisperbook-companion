@@ -37,6 +37,7 @@ pub(crate) struct WorkerPool {
     library: PathBuf,
     prefix: String,
     module_store: PathBuf,
+    packs_objects_dir: PathBuf,
     resident: Vec<String>,
     open: Semaphore,
     free: Mutex<Vec<Seat>>,
@@ -124,6 +125,7 @@ impl WorkerPool {
         library: PathBuf,
         prefix: String,
         attempts: &Path,
+        packs_objects_dir: PathBuf,
         work_notify: Arc<Notify>,
     ) -> Self {
         let seats = (0..module.max_workers)
@@ -141,6 +143,7 @@ impl WorkerPool {
             library,
             prefix,
             module_store: module.store.clone().unwrap_or_default(),
+            packs_objects_dir,
             resident: module
                 .resident_assets
                 .iter()
@@ -247,8 +250,13 @@ impl WorkerPool {
         let Some(name) = link.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if kept == "objects" && !self.resident.iter().any(|sha| sha == name) {
-            return false;
+        if kept == "objects" {
+            if self.resident.iter().any(|sha| sha == name)
+                && same_file(&self.module_store.join(kept).join(name), link)
+            {
+                return true;
+            }
+            return same_file(&self.packs_objects_dir.join(name), link);
         }
         same_file(&self.module_store.join(kept).join(name), link)
     }

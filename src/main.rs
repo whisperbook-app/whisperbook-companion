@@ -51,6 +51,47 @@ enum Command {
         #[arg(long)]
         prefix: String,
     },
+    /// Manage pinned model packs in this Companion host's CAS (ADR 0030).
+    Pack {
+        #[command(subcommand)]
+        action: PackCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackCommand {
+    /// List all catalog packs and whether each is installed on this Companion host.
+    List {
+        #[arg(long)]
+        config: std::path::PathBuf,
+    },
+    /// Download and verify a pinned `direct_url` pack from the host's catalog into CAS.
+    Install {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        pack_id: String,
+        /// Explicitly accept non-permissive or gated pack licenses when required.
+        #[arg(long)]
+        accept_license: bool,
+    },
+    /// Import a catalog pack from a local directory (and optional voices directory) into CAS.
+    Import {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        pack_id: String,
+        path: std::path::PathBuf,
+        #[arg(long)]
+        voices: Option<std::path::PathBuf>,
+        /// Explicitly accept non-permissive or gated pack licenses when required.
+        #[arg(long)]
+        accept_license: bool,
+    },
+    /// Remove an installed pack (refuses if referenced by active executions).
+    Remove {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        pack_id: String,
+    },
 }
 
 #[tokio::main]
@@ -96,6 +137,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Worker { library, prefix } => {
             whisperbook_companion::worker::run(&library, &prefix)?;
         }
+        Command::Pack { action } => match action {
+            PackCommand::List { config } => {
+                let cfg: Config = serde_json::from_slice(&std::fs::read(config)?)?;
+                let view = whisperbook_companion::packs::list_packs(&cfg)?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
+            PackCommand::Install {
+                config,
+                pack_id,
+                accept_license,
+            } => {
+                let cfg: Config = serde_json::from_slice(&std::fs::read(config)?)?;
+                let receipt = whisperbook_companion::packs::install_pack(
+                    &cfg,
+                    &pack_id,
+                    accept_license,
+                    true,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            }
+            PackCommand::Import {
+                config,
+                pack_id,
+                path,
+                voices,
+                accept_license,
+            } => {
+                let cfg: Config = serde_json::from_slice(&std::fs::read(config)?)?;
+                let receipt = whisperbook_companion::packs::import_pack(
+                    &cfg,
+                    &pack_id,
+                    &path,
+                    voices.as_deref(),
+                    accept_license,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            }
+            PackCommand::Remove { config, pack_id } => {
+                let cfg: Config = serde_json::from_slice(&std::fs::read(config)?)?;
+                let res = whisperbook_companion::packs::remove_pack_cli(&cfg, &pack_id)?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        },
     }
     Ok(())
 }

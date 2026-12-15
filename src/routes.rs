@@ -6,6 +6,7 @@ use crate::auth::{authorize, pair};
 use crate::config::{Client, normalized_base_path};
 use crate::db::dbjson;
 use crate::error::{ApiError, bad, conflict, internal};
+use crate::packs::{http_install_pack, http_list_packs, http_remove_pack};
 use crate::scheduler::{CancelShorthand, ControlRequest, SubmitRequest, assert_owner};
 use crate::store::{artifacts_exists, get_artifact, put_artifact};
 use crate::sync::{delete_vault, get_deltas, push_delta};
@@ -42,6 +43,9 @@ impl Host {
     pub fn router(&self) -> Router {
         let protected = Router::new()
             .route("/v2/capabilities", get(capabilities))
+            .route("/v2/packs", get(http_list_packs))
+            .route("/v2/packs/{pack_id}/install", post(http_install_pack))
+            .route("/v2/packs/{pack_id}", delete(http_remove_pack))
             .route("/v2/artifacts/exists", post(artifacts_exists))
             .route(
                 "/v2/artifacts/{hash}",
@@ -202,6 +206,7 @@ async fn healthz(State(host): State<Host>) -> Json<Value> {
         "protocol_version": whisperbook_wire::WIRE_VERSION,
         "sync_enabled": host.inner.config.sync.enabled,
         "discovery_enabled": host.inner.config.discovery.enabled,
+        "remote_pack_management_enabled": host.inner.config.packs.allow_remote_management,
         "workers": host.inner.config.workers,
         "modules_loaded": modules_loaded,
         "warm_idle_workers": host.warm_idle_workers(),
@@ -235,7 +240,11 @@ async fn capabilities(
         "required_features",
         "listed_versions",
         "worker_stores",
+        "model_library",
     ];
+    if host.inner.config.packs.allow_remote_management {
+        features.push("remote_pack_management");
+    }
     if host.inner.config.client_books {
         features.push("client_books");
     }
@@ -248,7 +257,12 @@ async fn capabilities(
     if host.inner.config.discovery.enabled {
         features.push("mdns_discovery");
     }
-    let modules = host.inner.capabilities.lock().unwrap().clone();
+    let mut modules = host.inner.capabilities.lock().unwrap().clone();
+    for m in &mut modules {
+        if let Some(adapter_id) = m["adapter_id"].as_str().map(str::to_owned) {
+            m["resident_model_assets"] = json!(host.effective_resident_assets(&adapter_id));
+        }
+    }
     Ok(Json(json!({
         "protocol_version": whisperbook_wire::WIRE_VERSION,
         "host_version": env!("CARGO_PKG_VERSION"),

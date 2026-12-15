@@ -1,0 +1,82 @@
+{
+  "pack_id": "phonon-40m-fr-q8-2026-10-20",
+  "adapter_id": "whisperbook-voice",
+  "module": "voice-phonon-fr",
+  "engine_id": "phonon",
+  "profile_id": "phonon-40m-fr-v2",
+  "runtime": "ptts",
+  "runtime_version": "0.9.0",
+  "title": "Phonon French",
+  "description": "Phonon 40M q8 · French · non-commercial local-import neural voices",
+  "license": "CC BY-NC 4.0 (weights); Apache-2.0 (voices & runtime)",
+  "license_url": "https://huggingface.co/gradium/phonon-40m-fr",
+  "requires_acceptance": true,
+  "commercial_use": false,
+  "distribution": "local_import",
+  "sample_rate": 24000,
+  "languages": [
+    "fr"
+  ],
+  "preset_ids": [
+    "lucien",
+    "default"
+  ],
+  "files": [
+    {
+      "role": "config",
+      "filename": "config.json",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "5915619c48c42faac1c5cb3d1526d1d90a18d21422addfd10db1c811a1466bb5",
+        "media_type": "application/json",
+        "byte_length": 4241
+      }
+    },
+    {
+      "role": "weights",
+      "filename": "model.q8.gguf",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "5582f05aae9bd8fffcdf19782e5ca4c14a9c15c2233d9be6bd98e656762f5c97",
+        "media_type": "application/octet-stream",
+        "byte_length": 74553568
+      }
+    },
+    {
+      "role": "tokenizer",
+      "filename": "tokenizer.json",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "a5e8c6060bf927ed367314f21355148fdf4acff6fadb94e49c86bc7182449433",
+        "media_type": "application/json",
+        "byte_length": 277749
+      }
+    },
+    {
+      "role": "voice_default",
+      "filename": "default-voice.safetensors",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "a8c97074fdb4044fc8da2873bdccd8b2a64beeedab859d241d5fc11c0c400aad",
+        "media_type": "application/octet-stream",
+        "byte_length": 256136
+      }
+    },
+    {
+      "role": "voice",
+      "filename": "lucien.safetensors",
+      "source_filename": "voices/LIv4NaG8ay4Mhqtd.safetensors",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "4f7f904c976c0b493e9d42654dc81d4f9e686b986fbb3a7d511a7dcc41c7dea6",
+        "media_type": "application/octet-stream",
+        "byte_length": 256136
+      }
+    }
+  ]
+}

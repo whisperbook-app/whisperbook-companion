@@ -1,0 +1,87 @@
+{
+  "pack_id": "phonon-31m-en-q8-2026-10-20",
+  "adapter_id": "whisperbook-voice",
+  "module": "voice-phonon-en",
+  "engine_id": "phonon",
+  "profile_id": "phonon-31m-en-v2",
+  "runtime": "ptts",
+  "runtime_version": "0.9.0",
+  "title": "Phonon English",
+  "description": "Phonon 31M q8 · English · fast pure-permissive neural voices",
+  "license": "Apache-2.0",
+  "license_url": "https://huggingface.co/gradium/phonon-31m-en/blob/0a1604157a6c659480e779361a61f809451d0d49/LICENSE",
+  "requires_acceptance": false,
+  "commercial_use": true,
+  "distribution": "direct_url",
+  "sample_rate": 24000,
+  "languages": [
+    "en"
+  ],
+  "preset_ids": [
+    "hadley",
+    "default"
+  ],
+  "files": [
+    {
+      "role": "config",
+      "filename": "config.json",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/0a1604157a6c659480e779361a61f809451d0d49/config.json",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85",
+        "media_type": "application/json",
+        "byte_length": 4634
+      }
+    },
+    {
+      "role": "weights",
+      "filename": "model.q8.gguf",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/0a1604157a6c659480e779361a61f809451d0d49/model.q8.gguf",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae",
+        "media_type": "application/octet-stream",
+        "byte_length": 64512352
+      }
+    },
+    {
+      "role": "tokenizer",
+      "filename": "tokenizer.json",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/0a1604157a6c659480e779361a61f809451d0d49/tokenizer.json",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936",
+        "media_type": "application/json",
+        "byte_length": 277967
+      }
+    },
+    {
+      "role": "voice_default",
+      "filename": "default-voice.safetensors",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/0a1604157a6c659480e779361a61f809451d0d49/default-voice.safetensors",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a",
+        "media_type": "application/octet-stream",
+        "byte_length": 256136
+      }
+    },
+    {
+      "role": "voice",
+      "filename": "hadley.safetensors",
+      "source_filename": "voices/bXwrkHhURL1VFJdG.safetensors",
+      "url": "https://huggingface.co/gradium/phonon-voices/resolve/a0637bef1714e5a42545a52932fedd71ed9ed522/voices/bXwrkHhURL1VFJdG.safetensors",
+      "artifact": {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 2,
+        "sha256": "a879938aa9a2df0a8220bdadef88137929f71e887bd91e7db205bd5fa11661d2",
+        "media_type": "application/octet-stream",
+        "byte_length": 256136
+      }
+    }
+  ]
+}
