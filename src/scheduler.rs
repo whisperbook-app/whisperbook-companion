@@ -913,34 +913,19 @@ impl Host {
             String::from_utf8(canonical_json_bytes(&req.request)?).map_err(internal)?;
         let key = exec_key(&client.client_id, &req.execution_id);
         let resident = self.resident_model_assets(&req.request)?;
-        let granted: HashSet<ArtifactRef> = refs.iter().cloned().collect();
-
-        // Validate stored bytes & transitive JSON dependencies OUTSIDE SQLite lock!
+        // Validate stored bytes for granted input artifacts OUTSIDE SQLite lock.
+        // Contracts v2.1 uses operation-specific dereferenced grants (ADR 0029):
+        // direct payload/model refs are enforced in validate_request() above, and
+        // each processor's Store strictly enforces grant-scoped reads at execution time.
         let host_io_check = self.clone();
         let refs_check = refs.clone();
         let resident_check = resident.clone();
-        let granted_check = granted.clone();
         tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
             for reference in &refs_check {
                 if resident_check.contains(reference) {
                     continue;
                 }
                 host_io_check.validate_stored(reference)?;
-                if reference.media_type == "application/json"
-                    || reference.media_type.ends_with("+json")
-                {
-                    let bytes =
-                        fs::read(host_io_check.object_path(&reference.sha256)).map_err(internal)?;
-                    let v: Value = serde_json::from_slice(&bytes).map_err(internal)?;
-                    let mut nested = Vec::new();
-                    collect_refs(&v, &mut nested)?;
-                    if nested.iter().any(|r| !granted_check.contains(r)) {
-                        return Err(bad(
-                            "undeclared_artifact",
-                            "Transitive artifact dependencies require explicit grants",
-                        ));
-                    }
-                }
             }
             Ok(())
         })
