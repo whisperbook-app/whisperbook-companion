@@ -3,8 +3,18 @@ on: [push, pull_request]
 jobs:
   rust:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: whisperbook-companion
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: whisperbook-companion
+      - uses: actions/checkout@v4
+        with:
+          repository: whisperbook-app/whisperbook-contracts
+          ref: fff168be164832d3eec4a5539eb267f48254a5ab
+          path: whisperbook-contracts
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
