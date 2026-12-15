@@ -1,45 +1,34 @@
-//! Worker pools for `library` modules. A pool has `max_workers` seats. A seat
-//! is one worker's place: a fixed attempt store,
-//! `data/attempts/<adapter_id>-worker-<n>`, and between jobs the warm
-//! `whisperbook-companion worker` subprocess that keeps the processor's models
-//! loaded. A job holds one seat from before its inputs are linked until its
-//! output is published, so the store path a worker sees never changes and a
-//! processor that keys warm state by that path stays warm.
+//! Warm worker pools for `library` modules with live event streaming, cooperative cancellation,
+//! seat-availability reporting, and idle RAM reaping (ADR 0028).
 //!
-//! Between jobs a seat's store keeps only its links to the module's resident
-//! model assets (`objects/<sha256>`) and `profiles/*`, so their files' ctime
-//! does not change from job to job; a link stays only while it is the module
-//! store's own file (same inode), and is made again otherwise. Everything else
-//! a job leaves is removed when the seat is freed and again before the next
-//! job. A worker that dies, answers `{"error":…}`, breaks the protocol, overruns
-//! its wall limit or is killed for a cancelled attempt is dropped; the next job
-//! on its seat waits for it to exit, empties the store completely, links in
-//! fresh and starts a new worker.
-use crate::{ApiError, Module, bad, host_io, internal, wall_limit_exceeded};
+//! Each `Seat` owns a fixed attempt store (`data/attempts/<adapter_id>-worker-<n>`) and a warm
+//! `whisperbook-companion worker` subprocess that loads the processor's C library once via
+//! `libloading`. Events stream line-by-line via `wb_<prefix>_call_with_events` as they occur.
+
+use crate::config::Module;
+use crate::error::{ApiError, bad, host_io, internal, oversized_event, wall_limit_exceeded};
+use crate::store::link_strict;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    fs,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::collections::HashMap;
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Semaphore, SemaphorePermit},
-};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 
-/// Upper bound on one worker reply line: the JSON-escaped NDJSON of one call.
-const MAX_REPLY_BYTES: u64 = 64 * 1024 * 1024;
-
-/// How long a seat waits for its killed or dead worker to exit before the
-/// store may be emptied for the next job.
+/// Maximum length of one JSON-line message emitted by the worker process.
+const MAX_LINE_BYTES: u64 = 2 * 1024 * 1024;
+/// Grace window after sending `{"cmd":"cancel"}` before hard-killing a non-cooperative worker.
+const COOPERATIVE_CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// Maximum time a seat waits for a dead/killed worker to exit before resetting its store.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) struct WorkerPool {
@@ -47,42 +36,32 @@ pub(crate) struct WorkerPool {
     binary: PathBuf,
     library: PathBuf,
     prefix: String,
-    /// The module's host store: `objects/<sha256>` of each resident asset,
-    /// and `profiles/`.
     module_store: PathBuf,
-    /// The resident assets' digests, linked into every seat's `objects/`.
     resident: Vec<String>,
-    /// One permit per seat no job holds.
     open: Semaphore,
-    /// The seats no job holds.
     free: Mutex<Vec<Seat>>,
-    /// Workers serving a call, by their seat's store.
     busy: Mutex<HashMap<PathBuf, Arc<Process>>>,
+    work_notify: Arc<Notify>,
 }
 
-/// One worker's place in the pool.
 struct Seat {
-    /// The attempt store every job on this seat is given.
     store: PathBuf,
-    /// The warm worker, kept between jobs while it stays healthy.
     worker: Option<Worker>,
-    /// The process that last served from `store`. When it did not come back
-    /// healthy, the next job waits for it to exit before emptying the store.
     last: Option<Arc<Process>>,
+    last_used: Option<Instant>,
 }
 
-/// A seat held by one job. Dropped, it removes the store and frees the seat.
 pub(crate) struct Held<'a> {
     pool: &'a WorkerPool,
     seat: Option<Seat>,
-    // Released after `drop` has returned the seat to the free list.
-    _permit: SemaphorePermit<'a>,
+    permit: Option<SemaphorePermit<'a>>,
 }
 
 struct Process {
     child: Mutex<Child>,
     killed: AtomicBool,
 }
+
 impl Process {
     fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
@@ -98,23 +77,21 @@ struct Worker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
+
 impl Drop for Worker {
     fn drop(&mut self) {
-        // Only a warm worker is kept, on its seat; any other is dropped, ending its process.
         self.process.kill();
     }
 }
 
-/// Marks a worker busy on an attempt store until the call ends. Dropped
-/// before `finish` (the call's future was dropped), it kills the worker.
 struct Busy<'a> {
     pool: &'a WorkerPool,
     store: PathBuf,
     process: Arc<Process>,
     finished: bool,
 }
+
 impl Busy<'_> {
-    /// Ends the busy mark; returns whether `kill_busy` killed the worker first.
     fn finish(mut self) -> bool {
         self.finished = true;
         self.release();
@@ -130,6 +107,7 @@ impl Busy<'_> {
         }
     }
 }
+
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         if !self.finished {
@@ -140,22 +118,21 @@ impl Drop for Busy<'_> {
 }
 
 impl WorkerPool {
-    /// The pool of a `library` module, whose seat `n` stores its jobs in
-    /// `<attempts>/<adapter_id>-worker-<n>`.
     pub(crate) fn new(
         module: &Module,
         binary: PathBuf,
         library: PathBuf,
         prefix: String,
         attempts: &Path,
+        work_notify: Arc<Notify>,
     ) -> Self {
-        // Reversed, so the first job takes seat 0.
         let seats = (0..module.max_workers)
             .rev()
             .map(|n| Seat {
                 store: attempts.join(format!("{}-worker-{n}", module.adapter_id)),
                 worker: None,
                 last: None,
+                last_used: None,
             })
             .collect();
         Self {
@@ -172,12 +149,43 @@ impl WorkerPool {
             open: Semaphore::new(module.max_workers),
             free: Mutex::new(seats),
             busy: Mutex::new(HashMap::new()),
+            work_notify,
         }
     }
 
-    /// Waits for a free seat, preferring one whose worker is warm. Waiting has
-    /// no timeout of its own: the caller abandons the wait by dropping the
-    /// future, which touches no seat.
+    /// Number of currently idle seats available for immediate scheduling (used by seat-aware `claim_next`).
+    pub(crate) fn available_seats(&self) -> usize {
+        self.open.available_permits()
+    }
+
+    /// Number of warm worker processes currently loaded in idle seats.
+    pub(crate) fn warm_idle_count(&self) -> usize {
+        self.free
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.worker.as_ref().is_some_and(|w| !w.process.exited()))
+            .count()
+    }
+
+    /// Drop idle warm workers untouched for longer than `idle_timeout` to free multi-GB model RAM (ADR 0028).
+    pub(crate) fn reap_idle(&self, idle_timeout: Duration) -> usize {
+        let now = Instant::now();
+        let mut free = self.free.lock().unwrap();
+        let mut reaped = 0;
+        for seat in free.iter_mut() {
+            if let (Some(_), Some(last_used)) = (&seat.worker, seat.last_used)
+                && now.saturating_duration_since(last_used) >= idle_timeout
+            {
+                seat.worker = None;
+                seat.last_used = None;
+                let _ = fs::remove_dir_all(&seat.store);
+                reaped += 1;
+            }
+        }
+        reaped
+    }
+
     pub(crate) async fn seat(&self) -> Result<Held<'_>, ApiError> {
         let permit = self.open.acquire().await.map_err(internal)?;
         let seat = {
@@ -193,14 +201,11 @@ impl WorkerPool {
         Ok(Held {
             pool: self,
             seat: Some(seat),
-            _permit: permit,
+            permit: Some(permit),
         })
     }
 
-    /// Kills the worker serving `attempt_store`, if one is.
     pub(crate) fn kill_busy(&self, attempt_store: &Path) {
-        // Kill under the busy lock: `Busy::finish` then either removed the
-        // entry first, or sees the kill and does not keep the worker warm.
         let mut busy = self.busy.lock().unwrap();
         if let Some(process) = busy.remove(attempt_store) {
             process.kill();
@@ -237,12 +242,7 @@ impl WorkerPool {
             stdout: BufReader::new(stdout),
         })
     }
-}
 
-impl WorkerPool {
-    /// Whether `link`, inside a seat's store at `kept` (`objects` or
-    /// `profiles`), is one this pool keeps between jobs: a link to the module
-    /// store's own file (same inode) for a resident asset or a profile.
     fn keeps(&self, kept: &str, link: &Path) -> bool {
         let Some(name) = link.file_name().and_then(|n| n.to_str()) else {
             return false;
@@ -253,8 +253,6 @@ impl WorkerPool {
         same_file(&self.module_store.join(kept).join(name), link)
     }
 
-    /// Removes everything a job left in `store` except the links kept between
-    /// jobs. Directories left empty are removed, the store itself included.
     fn prune(&self, store: &Path) -> std::io::Result<()> {
         let entries = match fs::read_dir(store) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -285,9 +283,6 @@ impl WorkerPool {
         Ok(())
     }
 
-    /// Links every resident asset into `store/objects` and every profile into
-    /// `store/profiles`, keeping each link that is already the module store's
-    /// own file.
     fn link_kept(&self, store: &Path) -> Result<(), ApiError> {
         for sha in &self.resident {
             keep_or_link(
@@ -318,11 +313,6 @@ impl Held<'_> {
         self.seat.as_mut().expect("a held seat")
     }
 
-    /// Readies the seat's store for a new job and returns its path. Under a
-    /// warm worker, everything an earlier job left is removed except the kept
-    /// links. A worker that did not come back healthy from its last job is
-    /// first waited for, then the store is emptied completely. Either way the
-    /// resident assets and profiles are then linked in (kept links stay).
     pub(crate) async fn prepare(&mut self) -> Result<PathBuf, ApiError> {
         let pool = self.pool;
         let seat = self.seat();
@@ -330,7 +320,6 @@ impl Held<'_> {
             seat.worker = None;
         }
         let warm = seat.worker.is_some();
-        // Kept on the seat until it has exited, even if this wait is abandoned.
         if seat.worker.is_none()
             && let Some(last) = seat.last.clone()
         {
@@ -344,7 +333,7 @@ impl Held<'_> {
             if exited.is_err() {
                 return Err(bad(
                     "unavailable",
-                    "The previous worker has not exited; its store cannot be reused yet",
+                    "Previous worker did not exit in time; its store cannot be reused yet",
                 ));
             }
             seat.last = None;
@@ -353,28 +342,42 @@ impl Held<'_> {
             empty_store(&seat.store).map_err(|e| host_io("Could not empty the worker store", e))?;
         }
         fs::create_dir_all(seat.store.join("objects"))
-            .map_err(|e| host_io("Could not make the worker store", e))?;
+            .map_err(|e| host_io("Could not create the worker store", e))?;
         pool.link_kept(&seat.store)?;
         Ok(seat.store.clone())
     }
 
-    /// Runs one invocation on the seat's warm worker (starting one if it has
-    /// none) and returns the processor's NDJSON verbatim. `limit` starts once
-    /// the worker holds the request; a worker still busy after it is killed.
-    pub(crate) async fn call(
+    /// Execute one invocation on the warm worker, streaming each `{"event": ...}` line live to
+    /// `on_event` and sending `{"cmd":"cancel"}` cooperatively if `cancel` triggers.
+    ///
+    /// Returns `Ok(true)` if the call finished normally (or cancelled cooperatively), keeping the
+    /// warm worker alive for subsequent jobs, or `Ok(false)` if the worker was forcefully killed
+    /// after ignoring cooperative cancellation.
+    pub(crate) async fn call_streaming<F, Fut>(
         &mut self,
         invocation: &Value,
         limit: Duration,
-    ) -> Result<String, ApiError> {
+        cancel: CancellationToken,
+        mut on_event: F,
+    ) -> Result<bool, ApiError>
+    where
+        F: FnMut(Value) -> Fut,
+        Fut: Future<Output = Result<(), ApiError>>,
+    {
         let pool = self.pool;
         let seat = self.seat();
         let store_text = seat
             .store
             .to_str()
             .ok_or_else(|| internal("Attempt store path is not UTF-8"))?;
-        let mut request = serde_json::to_vec(&json!({"store":store_text,"invocation":invocation}))
-            .map_err(internal)?;
+        let mut request = serde_json::to_vec(&json!({
+            "cmd": "call",
+            "store": store_text,
+            "invocation": invocation,
+        }))
+        .map_err(internal)?;
         request.push(b'\n');
+
         let mut worker = match seat.worker.take() {
             Some(worker) if !worker.process.exited() => worker,
             _ => pool.spawn()?,
@@ -390,59 +393,144 @@ impl Held<'_> {
             process: worker.process.clone(),
             finished: false,
         };
-        let outcome = tokio::time::timeout(limit, worker.exchange(&request)).await;
-        let killed = busy.finish();
-        // Every path but a clean reply drops `worker`, which kills its process.
-        match outcome {
-            Err(_) => Err(wall_limit_exceeded()),
-            Ok(Err(Broken::Oversized)) => Err(bad(
-                "resource_exhausted",
-                "Processor worker reply exceeds 64 MiB",
-            )),
-            Ok(Err(Broken::Lost(diagnostic))) => {
-                eprintln!("{} worker dropped: {diagnostic}", pool.adapter_id);
-                Err(bad(
-                    "unavailable",
-                    "Processor worker failed; a new worker starts on the next job",
-                ))
+
+        let result: Result<StreamOutcome, ApiError> = async {
+            let written = match worker.stdin.write_all(&request).await {
+                Ok(()) => worker.stdin.flush().await,
+                Err(e) => Err(e),
+            };
+            let wall_deadline = tokio::time::sleep(limit);
+            tokio::pin!(wall_deadline);
+            let mut cancel_sent = false;
+            let cancel_grace = tokio::time::sleep(Duration::from_secs(86_400));
+            tokio::pin!(cancel_grace);
+            let mut line = Vec::new();
+
+            loop {
+                line.clear();
+                let read_fut = async {
+                    (&mut worker.stdout)
+                        .take(MAX_LINE_BYTES + 1)
+                        .read_until(b'\n', &mut line)
+                        .await
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut wall_deadline => {
+                        return Err(wall_limit_exceeded());
+                    }
+                    _ = cancel.cancelled(), if !cancel_sent => {
+                        cancel_sent = true;
+                        let _ = worker.stdin.write_all(b"{\"cmd\":\"cancel\"}\n").await;
+                        let _ = worker.stdin.flush().await;
+                        cancel_grace.as_mut().reset(tokio::time::Instant::now() + COOPERATIVE_CANCEL_GRACE);
+                    }
+                    _ = &mut cancel_grace, if cancel_sent => {
+                        return Ok(StreamOutcome::ForceKilledAfterCancel);
+                    }
+                    read = read_fut => {
+                        if line.len() as u64 > MAX_LINE_BYTES {
+                            return Err(oversized_event());
+                        }
+                        match read {
+                            Err(e) => {
+                                return Err(bad("unavailable", format!("Cannot read worker reply: {e}")));
+                            }
+                            Ok(0) => {
+                                let msg = match written {
+                                    Err(e) => format!("Processor worker exited before receiving request: {e}"),
+                                    Ok(()) => "Processor worker exited before completing call".into(),
+                                };
+                                return Err(bad("unavailable", msg));
+                            }
+                            Ok(_) => {}
+                        }
+                        if !line.ends_with(b"\n") {
+                            return Err(bad("unavailable", "Processor worker closed stdout mid-line"));
+                        }
+                        let msg: Value = serde_json::from_slice(&line).map_err(|_| {
+                            bad(
+                                "unavailable",
+                                "Processor worker emitted non-JSON protocol line (did the processor write to stdout?)",
+                            )
+                        })?;
+                        if let Some(err) = msg.get("error").and_then(Value::as_str) {
+                            eprintln!("{} worker error: {err}", pool.adapter_id);
+                            return Err(bad(
+                                "unavailable",
+                                "Processor worker failed; a fresh worker starts on the next job",
+                            ));
+                        }
+                        if msg.get("done").and_then(Value::as_bool) == Some(true) {
+                            return Ok(StreamOutcome::Done);
+                        }
+                        if let Some(event) = msg.get("event") {
+                            on_event(event.clone()).await?;
+                        } else {
+                            return Err(bad(
+                                "unavailable",
+                                "Processor worker emitted unknown protocol message",
+                            ));
+                        }
+                    }
+                }
             }
-            Ok(Ok(output)) => {
+        }
+        .await;
+
+        let killed = busy.finish();
+        match result {
+            Ok(StreamOutcome::Done) => {
                 if !killed {
                     seat.worker = Some(worker);
+                    seat.last_used = Some(Instant::now());
                 }
-                Ok(output)
+                Ok(true)
+            }
+            Ok(StreamOutcome::ForceKilledAfterCancel) => {
+                drop(worker);
+                Ok(false)
+            }
+            Err(e) => {
+                drop(worker);
+                Err(e)
             }
         }
     }
 }
+
+enum StreamOutcome {
+    Done,
+    ForceKilledAfterCancel,
+}
+
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         if let Some(seat) = self.seat.take() {
-            // Between jobs a store holds only its kept links, and nothing once
-            // its worker is lost. A worker killed mid-job may still be writing;
-            // the next `prepare` waits for it and empties the store again.
             if seat.worker.is_none() || self.pool.prune(&seat.store).is_err() {
                 let _ = fs::remove_dir_all(&seat.store);
             }
             self.pool.free.lock().unwrap().push(seat);
         }
+        // Release the semaphore permit BEFORE waking scheduler workers so `available_seats()` sees it.
+        drop(self.permit.take());
+        self.pool.work_notify.notify_waiters();
     }
 }
 
-/// Hard-links `from` at `to`, unless `to` already is that file: a kept link is
-/// never made again, so the file's ctime does not change. Never copies.
 pub(crate) fn keep_or_link(from: &Path, to: &Path) -> Result<(), ApiError> {
     if same_file(from, to) {
         return Ok(());
     }
-    crate::link_strict(from, to).map_err(|e| match e.code {
+    link_strict(from, to).map_err(|e| match e.code {
         "link_crosses_devices" => bad("unavailable", e.message),
         _ => e,
     })
 }
 
-/// Whether `link` is a regular file sharing `original`'s inode.
+#[cfg(unix)]
 fn same_file(original: &Path, link: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     match (fs::symlink_metadata(original), fs::symlink_metadata(link)) {
         (Ok(a), Ok(b)) => {
             a.file_type().is_file()
@@ -454,7 +542,11 @@ fn same_file(original: &Path, link: &Path) -> bool {
     }
 }
 
-/// Removes a file, link or directory tree, without following links.
+#[cfg(not(unix))]
+fn same_file(_original: &Path, _link: &Path) -> bool {
+    false
+}
+
 fn remove_any(path: &Path) -> std::io::Result<()> {
     if fs::symlink_metadata(path)?.file_type().is_dir() {
         fs::remove_dir_all(path)
@@ -463,9 +555,6 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Removes a seat's store and everything in it. A tree that cannot be removed
-/// in place (a processor may leave a directory it cannot be emptied from) is
-/// renamed aside, so the seat's path is free for the next job.
 fn empty_store(store: &Path) -> std::io::Result<()> {
     match fs::remove_dir_all(store) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -480,53 +569,5 @@ fn empty_store(store: &Path) -> std::io::Result<()> {
             Ok(())
         }
         _ => Ok(()),
-    }
-}
-
-/// Why a worker cannot be kept after an exchange.
-enum Broken {
-    Oversized,
-    /// It exited, answered `{"error":…}` or broke the protocol (host-log text).
-    Lost(String),
-}
-
-impl Worker {
-    /// Sends one request line and reads one reply line.
-    async fn exchange(&mut self, request: &[u8]) -> Result<String, Broken> {
-        let written = match self.stdin.write_all(request).await {
-            Ok(()) => self.stdin.flush().await,
-            Err(e) => Err(e),
-        };
-        // A worker that failed to load wrote its error line before exiting, so
-        // read the reply even when the request could not be written.
-        let mut line = Vec::new();
-        let read = (&mut self.stdout)
-            .take(MAX_REPLY_BYTES + 1)
-            .read_until(b'\n', &mut line)
-            .await;
-        if line.len() as u64 > MAX_REPLY_BYTES {
-            return Err(Broken::Oversized);
-        }
-        if let Err(e) = read {
-            return Err(Broken::Lost(format!("cannot read its reply: {e}")));
-        }
-        if !line.ends_with(b"\n") {
-            return Err(Broken::Lost(match written {
-                Err(e) => format!("it exited; the request was not delivered: {e}"),
-                Ok(()) => "it exited before replying".into(),
-            }));
-        }
-        let reply: Value = serde_json::from_slice(&line).map_err(|_| {
-            Broken::Lost(
-                "its reply is not one JSON line (did the processor print to stdout?)".into(),
-            )
-        })?;
-        match (reply.get("output"), reply.get("error")) {
-            (Some(Value::String(output)), None) => Ok(output.clone()),
-            (None, Some(Value::String(message))) => Err(Broken::Lost(format!("error: {message}"))),
-            _ => Err(Broken::Lost(
-                "its reply has neither output nor error".into(),
-            )),
-        }
     }
 }
