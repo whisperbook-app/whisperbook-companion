@@ -768,11 +768,7 @@ impl Host {
     // -------------------------------------------------------------------------
 
     fn resident(&self, adapter_id: &str, r: &ArtifactRef) -> bool {
-        self.inner
-            .config
-            .modules
-            .iter()
-            .any(|m| m.adapter_id == adapter_id && m.resident_assets.contains(r))
+        self.effective_resident_assets(adapter_id).contains(r)
     }
 
     fn resident_model_assets(&self, request: &Value) -> Result<HashSet<ArtifactRef>, ApiError> {
@@ -791,13 +787,7 @@ impl Host {
         let adapter = request["execution_profile"]["adapter_id"]
             .as_str()
             .unwrap_or("");
-        self.inner
-            .config
-            .modules
-            .iter()
-            .find(|m| m.adapter_id == adapter)
-            .map(|m| m.resident_assets.clone())
-            .unwrap_or_default()
+        self.effective_resident_assets(adapter)
     }
 
     fn check_adapter_version(&self, request: &Value, module: &Module) -> Result<(), ApiError> {
@@ -2011,8 +2001,10 @@ impl Host {
         for reference in &refs {
             let to = store.join("objects").join(&reference.sha256);
             if resident.contains(reference) {
-                let owner = module.store.as_ref().ok_or_else(|| internal("no store"))?;
-                pool::keep_or_link(&owner.join("objects").join(&reference.sha256), &to)?;
+                let source = self
+                    .resident_object_path(module, &reference.sha256)
+                    .ok_or_else(|| internal("resident model asset missing on disk"))?;
+                pool::keep_or_link(&source, &to)?;
             } else {
                 self.validate_stored(reference)?;
                 link_or_copy(&self.object_path(&reference.sha256), &to)?;

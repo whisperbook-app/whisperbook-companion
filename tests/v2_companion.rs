@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 use whisperbook_companion::{
-    ArtifactRef, Client, Config, DiscoveryConfig, Host, Module, ModuleKind, SyncConfig,
-    TelemetryConfig, create_invite, revoke_client,
+    ArtifactRef, Client, Config, DiscoveryConfig, Host, Module, ModuleKind, PacksConfig,
+    SyncConfig, TelemetryConfig, create_invite, revoke_client,
 };
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -93,6 +93,7 @@ fn base_config(data_dir: PathBuf) -> Config {
         sync: SyncConfig::default(),
         discovery: DiscoveryConfig::default(),
         telemetry: None,
+        packs: PacksConfig::default(),
     }
 }
 

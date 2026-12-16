@@ -1,6 +1,6 @@
 [package]
 name = "whisperbook-companion"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 license = "MIT"
 description = "High-throughput HTTPS execution host for Whisperbook Contracts v2.0 with opt-in blind E2EE sync"

@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod discovery;
 mod error;
+pub mod packs;
 mod pool;
 mod qr;
 mod routes;
@@ -19,7 +20,7 @@ mod tls;
 pub mod worker;
 
 pub use auth::{create_invite, revoke_client};
-pub use config::{Client, Config, DiscoveryConfig, Module, ModuleKind, SyncConfig};
+pub use config::{Client, Config, DiscoveryConfig, Module, ModuleKind, PacksConfig, SyncConfig};
 pub use error::ApiError;
 pub use telemetry::TelemetryConfig;
 pub use whisperbook_wire::ArtifactRef;
@@ -56,6 +57,8 @@ pub(crate) struct Inner {
     pub(crate) config: Config,
     pub(crate) db: Mutex<Connection>,
     pub(crate) capabilities: Mutex<Vec<Value>>,
+    pub(crate) pack_assets: Mutex<HashMap<String, Vec<ArtifactRef>>>,
+    pub(crate) pack_op: tokio::sync::Mutex<()>,
     pub(crate) pools: HashMap<String, WorkerPool>,
     pub(crate) wall_limit: Mutex<Duration>,
     pub(crate) idle_timeout: Mutex<Duration>,
@@ -217,6 +220,7 @@ impl Host {
                             library.clone(),
                             prefix.clone(),
                             &config.data_dir.join("attempts"),
+                            packs::packs_objects_dir(&config.data_dir),
                             work_notify.clone(),
                         ),
                     );
@@ -289,12 +293,15 @@ impl Host {
             None => None,
         };
         let idle_timeout = Duration::from_secs(config.idle_timeout_seconds);
+        let initial_pack_assets = packs::installed_assets_by_adapter(&config.data_dir);
 
         let host = Self {
             inner: Arc::new(Inner {
                 config,
                 db: Mutex::new(db),
                 capabilities: Mutex::new(Vec::new()),
+                pack_assets: Mutex::new(initial_pack_assets),
+                pack_op: tokio::sync::Mutex::new(()),
                 pools,
                 wall_limit: Mutex::new(WALL_LIMIT),
                 idle_timeout: Mutex::new(idle_timeout),
@@ -410,7 +417,52 @@ impl Host {
             }));
         }
         *self.inner.capabilities.lock().unwrap() = values;
+        self.refresh_pack_assets();
         Ok(())
+    }
+
+    /// Re-scan installed packs under `data_dir/packs/` and refresh cached resident assets.
+    pub(crate) fn refresh_pack_assets(&self) {
+        let updated = packs::installed_assets_by_adapter(&self.inner.config.data_dir);
+        *self.inner.pack_assets.lock().unwrap() = updated;
+    }
+
+    /// Combined static `module.resident_assets` + dynamically installed pack assets for `adapter_id`.
+    pub(crate) fn effective_resident_assets(&self, adapter_id: &str) -> Vec<ArtifactRef> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if let Some(m) = self
+            .inner
+            .config
+            .modules
+            .iter()
+            .find(|m| m.adapter_id == adapter_id)
+        {
+            for asset in &m.resident_assets {
+                if seen.insert(asset.sha256.clone()) {
+                    out.push(asset.clone());
+                }
+            }
+        }
+        if let Some(pack_list) = self.inner.pack_assets.lock().unwrap().get(adapter_id) {
+            for asset in pack_list {
+                if seen.insert(asset.sha256.clone()) {
+                    out.push(asset.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve the on-disk path of a resident model asset (static module store or Companion pack CAS).
+    pub(crate) fn resident_object_path(&self, module: &Module, sha256: &str) -> Option<PathBuf> {
+        if module.resident_assets.iter().any(|a| a.sha256 == sha256)
+            && let Some(store) = &module.store
+        {
+            return Some(store.join("objects").join(sha256));
+        }
+        let pack_obj = packs::packs_objects_dir(&self.inner.config.data_dir).join(sha256);
+        pack_obj.is_file().then_some(pack_obj)
     }
 
     /// Serve HTTPS (or loopback HTTP for tests), graceful `SIGTERM`+`SIGINT`, TLS cert hot-reload,
